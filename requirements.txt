@@ -12,5 +12,6 @@ joblib==1.6.0
 kagglehub==1.0.3
 jupyterlab==4.6.7
 ipykernel==7.4.0
+openpyxl==3.1.5          # comparacion_modelos.xlsx
 streamlit==1.68.0
 huggingface_hub==2.6.0

@@ -28,6 +28,7 @@ Se segmentan iguanas, píxel por píxel, en las 148 fotos del dataset BIOS ([Kag
 │   ├── resultados_experimentos.csv una fila por experimento: nombre, fecha, semilla,
 │   │                               IoU y Dice por pliegue y tiempos
 │   ├── seleccion/<experimento>/    config.json, metricas_por_imagen.csv y curvas.png
+│   ├── comparacion_modelos.xlsx    IoU y Dice de todos los modelos frente a regresión logística
 │   ├── config_final.json           decisión del cuaderno 02; la lee el 03
 │   ├── modelo_final.joblib         modelo de la fase B (no se sube a GitHub)
 │   └── prueba_final/               métricas por foto y por lugar, figuras y registro
@@ -52,6 +53,15 @@ python -m ipykernel install --user --name iguanas-ml --display-name "Python (igu
 3. **`03_prueba_final.ipynb`**:
    - Fase B: entrena el modelo elegido con todo el desarrollo y lo guarda en `modelo_final.joblib`.
    - Fase C: prueba única en las 19 fotos de prueba. Está bloqueada hasta poner `EJECUTAR_PRUEBA = True` y no se repite si ya existe `prueba_final/registro.json`.
+
+**GPU.** Gradient Boosting se entrena con XGBoost en una GPU NVIDIA si la hay (se detecta sola; sin GPU usa la CPU con los mismos parámetros). Los otros cinco modelos son de scikit-learn, que no usa GPU. Random Forest se probó en GPU con XGBoost y fue más lento que scikit-learn con 16 núcleos, por eso se queda en CPU. El modelo final se guarda listo para predecir en CPU, así la interfaz y Hugging Face no necesitan GPU.
+
+**Mejoras contra los falsos positivos (fase A2b).** Los modelos base marcan cerca del 8 % de cada foto cuando la iguana ocupa el 1 %. `funciones.SegmentadorMejorado` (Gradient Boosting en GPU) agrega tres mejoras, que se evalúan de a una:
+1. muestreo realista del fondo (3000 : 15 000 por foto) y 5000 *negativos difíciles* por foto, elegidos con mapas fuera de muestra;
+2. contexto en dos etapas (*auto-context*): la etapa 2 usa el mapa de probabilidad de la etapa 1 en el entorno de cada píxel;
+3. entradas relativas a la foto: las 45 entradas estandarizadas con la media y la desviación de su propia foto.
+
+**Comparación de métricas.** Al final del cuaderno 02 se genera `BIOS_resultados/comparacion_modelos.xlsx`: IoU y Dice (media ± desviación entre pliegues) de todos los modelos, la diferencia y la mejora % frente a la regresión logística, y en cuántos pliegues la superan.
 
 Cada cuaderno se puede ejecutar en Jupyter (`jupyter lab`) o en VS Code con el kernel *Python (iguanas-ml)*.
 

@@ -314,6 +314,10 @@ PARAMS_BASE = {
     "Gradient Boosting": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
     "k-NN": {"n_neighbors": 15},
     "Naive Bayes": {"var_smoothing": 1e-9},
+    # Gradient Boosting con las mejoras 1, 2 y 3 (ver SegmentadorMejorado)
+    "GB mejorado": {"gb": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
+                    "fondo_por_foto": 15000, "negativos_dificiles": 5000,
+                    "relativas": True, "contexto": True},
 }
 
 
@@ -354,6 +358,9 @@ def muestra_entrenamiento(datos, lista_fotos, semilla):
 
 
 def entrenar(nombre, params, datos, lista_fotos, semilla):
+    if nombre == "GB mejorado":
+        p = dict(PARAMS_BASE[nombre] if params is None else params)
+        return SegmentadorMejorado(p).fit(datos, list(lista_fotos), semilla)
     modelo = crear_modelo(nombre, params)
     Xe, ye = muestra_entrenamiento(datos, lista_fotos, semilla)
     if nombre == "k-NN":
@@ -365,17 +372,150 @@ def entrenar(nombre, params, datos, lista_fotos, semilla):
 def para_cpu(modelo):
     """Deja un modelo XGBoost listo para predecir en CPU (para guardarlo y usarlo en la interfaz
     o en Hugging Face, donde no hay GPU). Los modelos de scikit-learn no cambian."""
-    if hasattr(modelo, "get_booster"):
+    if isinstance(modelo, SegmentadorMejorado):
+        for etapa in (modelo.etapa1, modelo.etapa2):
+            if etapa is not None:
+                para_cpu(etapa)
+    elif hasattr(modelo, "get_booster"):
         modelo.set_params(device="cpu")
     return modelo
 
 
 def mapa_probabilidad(modelo, x, seleccion):
     """Mapa 384x512 con la probabilidad de iguana en los píxeles seleccionados (0 fuera)."""
+    if hasattr(modelo, "mapa"):                     # GB mejorado: necesita la foto completa
+        return modelo.mapa(x, seleccion)
     mapa = np.zeros(seleccion.shape, np.float32)
     if seleccion.any():
         mapa[seleccion] = modelo.predict_proba(np.asarray(x)[seleccion].astype(np.float32))[:, 1]
     return mapa
+
+
+# ---------------------------------------------------------------------------
+# Gradient Boosting mejorado: mejoras 1 (muestreo), 2 (contexto) y 3 (entradas relativas)
+# ---------------------------------------------------------------------------
+NOMBRES_CONTEXTO = ["p", "p_suave2", "p_suave4", "p_suave8", "p_suave16",
+                    "p_max9", "p_max25", "p_menos_entorno", "p_relativa_max", "p_percentil"]
+
+
+def _contexto(p, sel):
+    """Mejora 2. Entradas de contexto a partir del mapa de probabilidad de la etapa 1:
+    la probabilidad del píxel, su promedio en el entorno a 4 escalas, el máximo cercano,
+    cuánto sobresale de su entorno y su posición dentro de la foto (relativa al máximo y percentil)."""
+    w = sel.astype(np.float32)
+    p = np.where(sel, p, 0).astype(np.float32)
+    capas = [p]
+    for s in (2, 4, 8, 16):                    # promedio ponderado que ignora los píxeles no válidos
+        capas.append(ndimage.gaussian_filter(p, s) / np.maximum(ndimage.gaussian_filter(w, s), 1e-6))
+    for t in (9, 25):
+        capas.append(ndimage.maximum_filter(p, t))
+    capas.append(p - capas[4])
+    valores = p[sel]
+    capas.append(p / max(float(valores.max()), 1e-6) if valores.size else p)
+    percentil = np.zeros_like(p)
+    if valores.size:
+        orden = np.argsort(np.argsort(valores))
+        percentil[sel] = orden / max(len(valores) - 1, 1)
+    capas.append(percentil)
+    return np.stack(capas, axis=-1)
+
+
+def _indices_muestra(mascara_v, g, n_iguana, n_fondo):
+    """Índices (sobre los píxeles válidos) de hasta n_iguana de iguana y n_fondo de fondo, al azar."""
+    iguana, fondo = np.flatnonzero(mascara_v), np.flatnonzero(~mascara_v)
+    return np.concatenate([g.choice(iguana, min(len(iguana), n_iguana), replace=False),
+                           g.choice(fondo, min(len(fondo), n_fondo), replace=False)])
+
+
+def _indices_dificiles(mascara, valido, p, n):
+    """Mejora 1b. Los n píxeles de fondo que el modelo más confunde con iguana (mayor probabilidad),
+    sin contar un margen de 3 px alrededor de la iguana, donde la máscara humana es imprecisa."""
+    mascara_v = mascara[valido]
+    lejos = ~ndimage.binary_dilation(mascara, iterations=3)[valido]
+    candidatos = np.flatnonzero(~mascara_v & lejos)
+    return candidatos[np.argsort(p[valido][candidatos])[::-1][:n]]
+
+
+class SegmentadorMejorado:
+    """Gradient Boosting (XGBoost, GPU si hay) con tres mejoras contra los falsos positivos.
+
+    1. Muestreo: el fondo se muestrea en proporción más realista (3000 iguana : 15000 fondo por foto)
+       y se agregan "negativos difíciles": los 5000 píxeles de fondo por foto que un primer modelo
+       confunde con iguana (medidos fuera de muestra, con una validación interna por lugares).
+    2. Contexto (auto-context, apilamiento en dos etapas): la etapa 1 da un mapa de probabilidad;
+       la etapa 2 recibe las entradas del píxel más 10 entradas de ese mapa en el entorno
+       (promedios a varias escalas, máximo cercano, percentil en la foto). Así aprende que la iguana
+       es una mancha compacta y que un píxel suelto parecido a iguana entre hojas no lo es.
+       Para entrenar la etapa 2 se usan mapas fuera de muestra (si no, la etapa 1 sería demasiado
+       confiada en sus propias fotos de entrenamiento).
+    3. Entradas relativas a la foto: a las 45 entradas se suman las mismas 45 estandarizadas con la
+       media y la desviación de su propia foto (corrige diferencias de luz entre fotos).
+    """
+
+    def __init__(self, params):
+        self.params = params
+        self.etapa1 = None
+        self.etapa2 = None
+
+    def _gb(self):
+        return crear_modelo("Gradient Boosting", self.params["gb"])
+
+    def _filas(self, x, valido, p_contexto=None):
+        """Matriz (píxeles válidos x entradas) de una foto."""
+        filas = np.asarray(x)[valido].astype(np.float32)
+        if self.params["relativas"]:
+            media, desv = filas.mean(axis=0), filas.std(axis=0) + 1e-6
+            filas = np.hstack([filas, (filas - media) / desv])
+        if p_contexto is not None:
+            filas = np.hstack([filas, _contexto(p_contexto, valido)[valido]])
+        return filas
+
+    def _mapa_etapa(self, modelo, x, valido, p_contexto=None):
+        mapa = np.zeros(valido.shape, np.float32)
+        if valido.any():
+            mapa[valido] = modelo.predict_proba(self._filas(x, valido, p_contexto))[:, 1]
+        return mapa
+
+    def _entrenar_en(self, datos, fotos, indices, contextos=None):
+        Xs, ys = [], []
+        for n in fotos:
+            v = datos.validos[n]
+            filas = self._filas(datos.X[n], v, None if contextos is None else contextos[n])
+            Xs.append(filas[indices[n]])
+            ys.append(datos.mascaras[n][v][indices[n]])
+        return self._gb().fit(np.vstack(Xs), np.concatenate(ys).astype(int))
+
+    def fit(self, datos, fotos, semilla):
+        from sklearn.model_selection import GroupKFold
+        P = self.params
+        g = np.random.default_rng(semilla)
+        base = {n: _indices_muestra(datos.mascaras[n][datos.validos[n]], g,
+                                    MAX_IGUANA_POR_FOTO, P["fondo_por_foto"]) for n in fotos}
+
+        # Mapas fuera de muestra de las fotos de entrenamiento (validación interna por lugares)
+        lugares = datos.tabla.loc[fotos, "escena"].to_numpy()
+        fuera = {}
+        for ent, val in GroupKFold(n_splits=3).split(fotos, groups=lugares):
+            m = self._entrenar_en(datos, [fotos[i] for i in ent], base)
+            for i in val:
+                n = fotos[i]
+                fuera[n] = self._mapa_etapa(m, datos.X[n], datos.validos[n])
+
+        # Mejora 1b: negativos difíciles según los mapas fuera de muestra
+        indices = {n: np.unique(np.concatenate([
+            base[n], _indices_dificiles(datos.mascaras[n], datos.validos[n], fuera[n],
+                                        P["negativos_dificiles"])])) for n in fotos}
+
+        if P["contexto"]:
+            self.etapa1 = self._entrenar_en(datos, fotos, base)                  # da el mapa de contexto
+            self.etapa2 = self._entrenar_en(datos, fotos, indices, contextos=fuera)
+        else:
+            self.etapa2 = self._entrenar_en(datos, fotos, indices)
+        return self
+
+    def mapa(self, x, seleccion):
+        contexto = self._mapa_etapa(self.etapa1, x, seleccion) if self.etapa1 is not None else None
+        return self._mapa_etapa(self.etapa2, x, seleccion, contexto)
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +587,16 @@ def registrar_experimento(fila):
         viejo = pd.read_csv(CSV_EXPERIMENTOS)
         viejo = viejo[viejo["experimento"] != fila["experimento"]]
         nueva = pd.concat([viejo, nueva], ignore_index=True)
-    nueva.to_csv(CSV_EXPERIMENTOS, index=False)
+    # Si el CSV está abierto en Excel, Windows no deja escribirlo: se reintenta durante 5 minutos
+    for intento in range(60):
+        try:
+            nueva.to_csv(CSV_EXPERIMENTOS, index=False)
+            return
+        except PermissionError:
+            if intento == 0:
+                print(f"{CSV_EXPERIMENTOS.name} está abierto en otro programa (¿Excel?): ciérralo para continuar.")
+            time.sleep(5)
+    raise PermissionError(f"No se pudo escribir {CSV_EXPERIMENTOS}: ciérralo en Excel y vuelve a ejecutar.")
 
 
 def tabla_experimentos():
