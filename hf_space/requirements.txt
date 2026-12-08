@@ -1,0 +1,11 @@
+# Mismas versiones que el entorno iguanas-ml (el modelo se guardó con scikit-learn 1.9.1)
+numpy==2.4.6
+pandas==3.1.2
+scipy==1.17.1
+scikit-image==0.26.0
+scikit-learn==1.9.1
+xgboost-cpu==3.2.0      # misma versión que el entrenamiento, sin CUDA (el Space no tiene GPU)
+matplotlib==3.11.2
+pillow==13.0.0
+joblib==1.6.0
+streamlit==1.68.0

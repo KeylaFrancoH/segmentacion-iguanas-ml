@@ -1,0 +1,16 @@
+# Entorno de Miniconda: iguanas-ml (Python 3.11)
+# Dataset: Kaggle hvelesaca/iguanadataset, versión 3 (fijada en 01_analisis_y_particion.ipynb)
+numpy==2.4.6
+pandas==3.1.2
+scipy==1.17.1
+scikit-image==0.26.0
+scikit-learn==1.9.1
+xgboost==3.2.0          # Random Forest y Gradient Boosting en GPU (CUDA) o CPU
+matplotlib==3.11.2
+pillow==13.0.0
+joblib==1.6.0
+kagglehub==1.0.3
+jupyterlab==4.6.7
+ipykernel==7.4.0
+streamlit==1.68.0
+huggingface_hub==2.6.0

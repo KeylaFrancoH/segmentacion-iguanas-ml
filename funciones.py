@@ -1,0 +1,802 @@
+"""Funciones comunes de los cuadernos 02 y 03 (y de la interfaz).
+
+Todo lo que se usa en más de un lugar vive aquí, para que la selección de modelos (02),
+la prueba final (03) y la interfaz calculen las entradas, las métricas y la limpieza
+exactamente igual.
+"""
+import hashlib
+import io
+import json
+import platform
+import subprocess
+import sys
+import time
+import warnings
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from PIL import Image
+from scipy import ndimage
+from scipy.signal import fftconvolve
+from skimage.color import rgb2hsv, rgb2lab
+from skimage.feature import local_binary_pattern
+from skimage.filters import gabor_kernel
+from skimage.morphology import disk
+
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.naive_bayes import GaussianNB
+
+# ---------------------------------------------------------------------------
+# Rutas y ajustes generales
+# ---------------------------------------------------------------------------
+PROYECTO = Path(__file__).resolve().parent
+RUTA_DATOS = PROYECTO / "BIOS_por_escenas"
+BIOS = RUTA_DATOS / "BIOS_RGB"
+RUTA_CARACT = PROYECTO / "caracteristicas"
+RUTA_RESULTADOS = PROYECTO / "BIOS_resultados"
+RUTA_SELECCION = RUTA_RESULTADOS / "seleccion"
+RUTA_PRUEBA = RUTA_RESULTADOS / "prueba_final"
+CSV_EXPERIMENTOS = RUTA_RESULTADOS / "resultados_experimentos.csv"
+CONFIG_FINAL = RUTA_RESULTADOS / "config_final.json"
+MODELO_FINAL = RUTA_RESULTADOS / "modelo_final.joblib"
+REGISTRO_PRUEBA = RUTA_PRUEBA / "registro.json"
+
+# Datalake: catálogo del dataset (zona curada) y fotos subidas en la interfaz
+CATALOGO = RUTA_DATOS / "catalogo.csv"
+RUTA_SUBIDAS = PROYECTO / "BIOS_subidas"
+REGISTRO_SUBIDAS = RUTA_SUBIDAS / "registro_subidas.csv"
+FUENTE_DATASET = "kaggle hvelesaca/iguanadataset v3"
+DIST_CASI_IGUAL = 10            # bits distintos (de 256) para considerar dos fotos casi iguales
+
+SEMILLA = 42
+ANCHO, ALTO = 512, 384          # resolución de trabajo
+N_PLIEGUES = 5
+
+# Muestreo de píxeles para entrenar
+MAX_IGUANA_POR_FOTO = 3000
+FONDO_POR_FOTO = 3000
+MUESTRA_KNN = 10000             # k-NN es lento: se entrena con una muestra más pequeña
+
+# k-NN se evalúa en la validación cruzada solo en 1 de cada 2 filas y columnas
+REJILLA = np.zeros((ALTO, ANCHO), bool)
+REJILLA[::2, ::2] = True
+
+BORDES_PROB = np.linspace(0, 1, 101)    # umbrales 0 %, 1 %, ..., 100 %
+
+# ---------------------------------------------------------------------------
+# Lectura de la partición por escenas (sale del cuaderno 01)
+# ---------------------------------------------------------------------------
+def cargar_tabla():
+    """Una fila por foto: rutas, carpeta, lugar (escena), fold y conjunto."""
+    assert BIOS.is_dir(), f"No encontré {BIOS}. Ejecuta primero 01_analisis_y_particion.ipynb."
+    part = pd.read_csv(RUTA_DATOS / "particion_escenas.csv", dtype={"numero": str})
+    part["numero"] = part["numero"].str.zfill(3)
+    part = part.set_index("numero")
+
+    filas = {}
+    for carpeta in ("train", "val", "test"):
+        for ruta in sorted((BIOS / carpeta / "Imgs").glob("*.*")):      # .jpg y .png
+            filas[ruta.stem] = {"foto": str(ruta),
+                                "mascara": str(BIOS / carpeta / "GT" / f"{ruta.stem}.png"),
+                                "carpeta": carpeta}
+    tabla = pd.DataFrame.from_dict(filas, orient="index").sort_index()
+    tabla.index.name = "foto"
+
+    assert len(tabla) == 148, f"Hay {len(tabla)} fotos, se esperaban 148."
+    assert all(Path(m).exists() for m in tabla["mascara"]), "Hay fotos sin máscara."
+    assert set(tabla.index) == set(part.index), "particion_escenas.csv no coincide con las fotos."
+
+    tabla["escena"] = part.loc[tabla.index, "lugar"]
+    tabla["fold"] = part.loc[tabla.index, "fold"].astype(int)            # -1 = prueba
+    tabla["particion_autor"] = part.loc[tabla.index, "particion_original"]
+    assert (tabla["carpeta"] == part.loc[tabla.index, "particion_nueva"]).all()
+    tabla["conjunto"] = np.where(tabla["fold"] == -1, "prueba", "desarrollo")
+    return tabla
+
+
+# ---------------------------------------------------------------------------
+# Imágenes, máscaras y máscara de validez
+# ---------------------------------------------------------------------------
+def mascara_validez(img, negro_exacto=2, min_pixeles=500):
+    """True = píxel válido. Quita las franjas negras del registro: píxeles con brillo <= 2
+    que forman una zona pegada al borde de al menos 500 px (mismo criterio del cuaderno 01).
+    Se calcula a tamaño original y luego se lleva a 512 x 384."""
+    g = np.array(img.convert("L"))
+    etiquetas, _ = ndimage.label(g <= negro_exacto)
+    tocan_borde = set(np.unique(np.concatenate([etiquetas[0], etiquetas[-1],
+                                                etiquetas[:, 0], etiquetas[:, -1]]))) - {0}
+    tamano_comp = np.bincount(etiquetas.ravel())
+    invalidas = [k for k in tocan_borde if tamano_comp[k] >= min_pixeles]
+    relleno = Image.fromarray(np.isin(etiquetas, invalidas)).resize((ANCHO, ALTO), Image.NEAREST)
+    return ~np.array(relleno)
+
+
+def preparar_imagen(img):
+    """Imagen PIL (cualquier tamaño) -> (rgb 384x512x3 uint8, válido 384x512 bool)."""
+    img = img.convert("RGB")
+    rgb = np.array(img.resize((ANCHO, ALTO), Image.BOX))
+    return rgb, mascara_validez(img)
+
+
+def leer_mascara(ruta, tamano=(ANCHO, ALTO)):
+    m = Image.open(ruta).convert("L")
+    if tamano is not None:
+        m = m.resize(tamano, Image.NEAREST)
+    return np.array(m) > 127                 # True = iguana
+
+
+# ---------------------------------------------------------------------------
+# Las 45 entradas de cada píxel
+# ---------------------------------------------------------------------------
+NOMBRES = (["R", "G", "B", "H", "S", "V", "L", "a", "b",
+            "media7", "variacion7", "variacion15", "bordes", "laplaciano"]
+           + [f"{c}_s{s}" for s in (2, 6, 12) for c in ("L", "a", "b")]
+           + ["variacion31"]
+           + ["contraste_L", "contraste_a", "contraste_b"]
+           + [f"lbp{k}" for k in range(10)]
+           + [f"gabor_f{f}_{t}" for f in (0.1, 0.25) for t in (0, 45, 90, 135)])
+
+KERNELS_GABOR = [gabor_kernel(frequency=f, theta=np.deg2rad(t))
+                 for f in (0.1, 0.25) for t in (0, 45, 90, 135)]
+
+
+def variacion_local(x, tam):
+    media = ndimage.uniform_filter(x, tam)
+    media2 = ndimage.uniform_filter(x * x, tam)
+    return np.sqrt(np.maximum(media2 - media * media, 0))
+
+
+def entradas(rgb):
+    """rgb 384x512x3 uint8 -> 384x512x45 float16."""
+    rgb01 = rgb.astype(np.float32) / 255
+    hsv = rgb2hsv(rgb01)
+    lab = rgb2lab(rgb01).astype(np.float32)
+    L = lab[..., 0]
+    capas = [rgb01[..., 0], rgb01[..., 1], rgb01[..., 2],
+             hsv[..., 0], hsv[..., 1], hsv[..., 2],
+             lab[..., 0], lab[..., 1], lab[..., 2],
+             ndimage.uniform_filter(L, 7),
+             variacion_local(L, 7),
+             variacion_local(L, 15),
+             np.hypot(ndimage.sobel(L, 0), ndimage.sobel(L, 1)),
+             ndimage.laplace(L)]
+    for s in (2, 6, 12):                                  # color del entorno a 3 escalas
+        for c in range(3):
+            capas.append(ndimage.gaussian_filter(lab[..., c], s))
+    capas.append(variacion_local(L, 31))                  # variación amplia
+    for c in range(3):                                    # contraste local
+        capas.append(lab[..., c] - ndimage.gaussian_filter(lab[..., c], 20))
+    lbp = local_binary_pattern((L * 2.55).astype(np.uint8), P=8, R=1, method="uniform")
+    for k in range(10):                                   # frecuencia de cada micro-patrón
+        capas.append(ndimage.uniform_filter((lbp == k).astype(np.float32), 15))
+    L01 = L / 100
+    for kern in KERNELS_GABOR:                            # magnitud de Gabor, suavizada
+        real = fftconvolve(L01, np.real(kern), mode="same")
+        imag = fftconvolve(L01, np.imag(kern), mode="same")
+        capas.append(ndimage.gaussian_filter(np.hypot(real, imag), 4))
+    return np.stack(capas, axis=-1).astype(np.float16)
+
+
+# ---------------------------------------------------------------------------
+# Caché de características en disco (se calculan una sola vez)
+# ---------------------------------------------------------------------------
+def _calcular_una(n, ruta_foto, ruta_mascara):
+    rgb, valido = preparar_imagen(Image.open(ruta_foto))
+    np.save(RUTA_CARACT / f"{n}.npy", entradas(rgb))
+    return n, valido, leer_mascara(ruta_mascara)
+
+
+def calcular_caracteristicas(tabla, forzar=False, n_jobs=-2):
+    """Guarda caracteristicas/<foto>.npy (45 entradas) y caracteristicas/mascaras_validos.npz.
+    Solo calcula las fotos que falten (o todas si forzar=True)."""
+    from joblib import Parallel, delayed
+    RUTA_CARACT.mkdir(exist_ok=True)
+    info = {"nombres": NOMBRES, "ancho": ANCHO, "alto": ALTO}
+    ruta_info = RUTA_CARACT / "info.json"
+    if ruta_info.exists() and json.loads(ruta_info.read_text(encoding="utf-8")) != info:
+        print("Las características guardadas usan otras entradas o resolución: se recalculan.")
+        forzar = True
+    ruta_mv = RUTA_CARACT / "mascaras_validos.npz"
+    faltan = [n for n in tabla.index if forzar or not (RUTA_CARACT / f"{n}.npy").exists()]
+    if not faltan and ruta_mv.exists():
+        print(f"Características ya calculadas ({len(tabla)} fotos) en {RUTA_CARACT}")
+        return
+    t0 = time.time()
+    res = Parallel(n_jobs=n_jobs)(delayed(_calcular_una)(n, tabla.loc[n, "foto"], tabla.loc[n, "mascara"])
+                                  for n in tabla.index)
+    mv = {}
+    for n, valido, mascara in res:
+        mv[f"v_{n}"] = valido
+        mv[f"m_{n}"] = mascara
+    np.savez_compressed(ruta_mv, **mv)
+    ruta_info.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"Características de {len(tabla)} fotos calculadas en {time.time() - t0:.0f} s")
+
+
+@dataclass
+class Datos:
+    tabla: pd.DataFrame          # solo las fotos cargadas
+    X: dict                      # foto -> 384x512x45 (float16, leído desde disco)
+    mascaras: dict               # foto -> 384x512 bool (True = iguana)
+    validos: dict                # foto -> 384x512 bool (True = píxel válido)
+
+
+def cargar_datos(conjuntos=("desarrollo",)):
+    """Carga características, máscaras y validez de las fotos de los conjuntos pedidos.
+    El cuaderno 02 solo carga 'desarrollo': las máscaras de prueba no se leen."""
+    tabla = cargar_tabla()
+    calcular_caracteristicas(tabla)
+    tabla = tabla[tabla["conjunto"].isin(conjuntos)].copy()
+    mv = np.load(RUTA_CARACT / "mascaras_validos.npz")
+    X = {n: np.load(RUTA_CARACT / f"{n}.npy", mmap_mode="r") for n in tabla.index}
+    mascaras = {n: mv[f"m_{n}"] for n in tabla.index}
+    validos = {n: mv[f"v_{n}"] for n in tabla.index}
+    return Datos(tabla, X, mascaras, validos)
+
+
+def crear_pliegues(datos):
+    """Los 5 folds del cuaderno 01 (columna fold): cada lugar completo en un solo fold."""
+    dev = datos.tabla[datos.tabla["conjunto"] == "desarrollo"]
+    pliegues = []
+    for k in sorted(dev["fold"].unique()):
+        val = list(dev.index[dev["fold"] == k])
+        ent = list(dev.index[dev["fold"] != k])
+        assert not set(dev.loc[ent, "escena"]) & set(dev.loc[val, "escena"])
+        pliegues.append((ent, val))
+    assert len(pliegues) == N_PLIEGUES
+    return pliegues
+
+
+# ---------------------------------------------------------------------------
+# Métricas
+# ---------------------------------------------------------------------------
+def iou(pred, verdad):
+    union = np.logical_or(pred, verdad).sum()
+    return float(np.logical_and(pred, verdad).sum() / union) if union > 0 else 1.0
+
+
+def dice(pred, verdad):
+    total = pred.sum() + verdad.sum()
+    return float(2 * np.logical_and(pred, verdad).sum() / total) if total > 0 else 1.0
+
+
+def conteos(puntaje, verdad, bordes):
+    """Cuántos píxeles de iguana y de fondo caen en cada cajita de puntaje."""
+    return np.histogram(puntaje[verdad], bordes)[0], np.histogram(puntaje[~verdad], bordes)[0]
+
+
+def iou_dice_por_umbral(pos, neg, sentido="mayor"):
+    """IoU y Dice para cada umbral (borde izquierdo de cada cajita).
+    sentido='mayor': iguana si puntaje >= umbral; 'menor': iguana si puntaje < umbral."""
+    if sentido == "mayor":
+        vp = np.cumsum(pos[::-1])[::-1]
+        fp = np.cumsum(neg[::-1])[::-1]
+    else:
+        vp = np.concatenate([[0], np.cumsum(pos)[:-1]])
+        fp = np.concatenate([[0], np.cumsum(neg)[:-1]])
+    fn = pos.sum() - vp
+    return vp / np.maximum(vp + fp + fn, 1), 2 * vp / np.maximum(2 * vp + fp + fn, 1)
+
+
+# ---------------------------------------------------------------------------
+# Modelos
+# ---------------------------------------------------------------------------
+def _hay_gpu():
+    """True si XGBoost puede entrenar en una GPU NVIDIA (CUDA)."""
+    try:
+        import xgboost as xgb
+        xgb.XGBClassifier(n_estimators=1, device="cuda").fit(np.zeros((4, 1)), [0, 1, 0, 1])
+        return True
+    except Exception:
+        return False
+
+
+# Gradient Boosting se entrena con XGBoost en la GPU (si hay una NVIDIA; sin GPU, en CPU con los
+# mismos parámetros). Los demás modelos son de scikit-learn, que no usa GPU. Random Forest se
+# probó en GPU con XGBoost y fue más lento (58 s) que scikit-learn con 16 núcleos (32 s).
+DISPOSITIVO = "cuda" if _hay_gpu() else "cpu"
+# Al predecir, XGBoost en GPU copia los datos desde la CPU; el aviso no indica un error
+warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*")
+
+PARAMS_BASE = {
+    "Regresión logística": {"C": 1.0},
+    "Árbol de decisión": {"max_depth": 12, "min_samples_leaf": 50},
+    "Random Forest": {"n_estimators": 100, "max_depth": 15, "min_samples_leaf": 20},
+    "Gradient Boosting": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
+    "k-NN": {"n_neighbors": 15},
+    "Naive Bayes": {"var_smoothing": 1e-9},
+}
+
+
+def crear_modelo(nombre, params=None):
+    p = dict(PARAMS_BASE[nombre] if params is None else params)
+    if nombre == "Regresión logística":
+        return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, **p))
+    if nombre == "Árbol de decisión":
+        return DecisionTreeClassifier(random_state=SEMILLA, **p)
+    if nombre == "Random Forest":
+        return RandomForestClassifier(n_jobs=-1, random_state=SEMILLA, **p)
+    if nombre == "Gradient Boosting":
+        from xgboost import XGBClassifier
+        p.setdefault("max_depth", 0)              # árboles por número de hojas, como HistGradientBoosting
+        return XGBClassifier(tree_method="hist", grow_policy="lossguide", device=DISPOSITIVO,
+                             random_state=SEMILLA, **p)
+    if nombre == "k-NN":
+        return make_pipeline(StandardScaler(), KNeighborsClassifier(n_jobs=-1, **p))
+    if nombre == "Naive Bayes":
+        return GaussianNB(**p)
+    raise ValueError(f"Modelo desconocido: {nombre}")
+
+
+def muestra_entrenamiento(datos, lista_fotos, semilla):
+    """Hasta 3000 píxeles de iguana y 3000 de fondo (válidos) por foto."""
+    g = np.random.default_rng(semilla)
+    Xs, ys = [], []
+    for n in lista_fotos:
+        v, m = datos.validos[n], datos.mascaras[n]
+        iguana = np.flatnonzero((m & v).ravel())
+        fondo = np.flatnonzero((~m & v).ravel())
+        iguana = g.choice(iguana, min(len(iguana), MAX_IGUANA_POR_FOTO), replace=False)
+        fondo = g.choice(fondo, min(len(fondo), FONDO_POR_FOTO), replace=False)
+        planos = np.asarray(datos.X[n]).reshape(-1, len(NOMBRES))
+        Xs.append(planos[np.concatenate([iguana, fondo])])
+        ys.append(np.concatenate([np.ones(len(iguana)), np.zeros(len(fondo))]))
+    return np.vstack(Xs).astype(np.float32), np.concatenate(ys).astype(int)
+
+
+def entrenar(nombre, params, datos, lista_fotos, semilla):
+    modelo = crear_modelo(nombre, params)
+    Xe, ye = muestra_entrenamiento(datos, lista_fotos, semilla)
+    if nombre == "k-NN":
+        idx = np.random.default_rng(semilla).choice(len(ye), min(len(ye), MUESTRA_KNN), replace=False)
+        Xe, ye = Xe[idx], ye[idx]
+    return modelo.fit(Xe, ye)
+
+
+def para_cpu(modelo):
+    """Deja un modelo XGBoost listo para predecir en CPU (para guardarlo y usarlo en la interfaz
+    o en Hugging Face, donde no hay GPU). Los modelos de scikit-learn no cambian."""
+    if hasattr(modelo, "get_booster"):
+        modelo.set_params(device="cpu")
+    return modelo
+
+
+def mapa_probabilidad(modelo, x, seleccion):
+    """Mapa 384x512 con la probabilidad de iguana en los píxeles seleccionados (0 fuera)."""
+    mapa = np.zeros(seleccion.shape, np.float32)
+    if seleccion.any():
+        mapa[seleccion] = modelo.predict_proba(np.asarray(x)[seleccion].astype(np.float32))[:, 1]
+    return mapa
+
+
+# ---------------------------------------------------------------------------
+# Limpieza de la máscara (post-procesamiento)
+# ---------------------------------------------------------------------------
+EST = disk(2)
+AREAS_LIMPIEZA = [0, 50, 200, 500, 1000, "mayor"]      # "mayor" = solo la mancha más grande
+UMBRALES_LIMPIEZA = np.round(np.arange(0.05, 0.96, 0.05), 2)
+
+
+def limpiar(pred, valido, area_min):
+    pred = ndimage.binary_opening(pred, EST)
+    pred = ndimage.binary_closing(pred, EST)
+    pred = ndimage.binary_fill_holes(pred)
+    etiquetas, k = ndimage.label(pred)
+    if k > 0 and area_min != 0:
+        tamanos = ndimage.sum(pred, etiquetas, range(1, k + 1))
+        if area_min == "mayor":
+            pred = etiquetas == (1 + tamanos.argmax())
+        else:
+            pred = np.isin(etiquetas, 1 + np.flatnonzero(tamanos >= area_min))
+    return pred & valido
+
+
+def segmentar(mapa, valido, umbral, limpieza=None):
+    """Mapa de probabilidad -> máscara binaria (con limpieza si se pide)."""
+    if limpieza:
+        return limpiar(mapa >= limpieza["umbral"], valido, limpieza["area_min"])
+    return (mapa >= umbral) & valido
+
+
+# ---------------------------------------------------------------------------
+# Registro de experimentos
+# ---------------------------------------------------------------------------
+def _json(obj):
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    return str(obj)
+
+
+def guardar_json(ruta, datos):
+    Path(ruta).parent.mkdir(parents=True, exist_ok=True)
+    Path(ruta).write_text(json.dumps(datos, ensure_ascii=False, indent=2, default=_json), encoding="utf-8")
+
+
+def leer_json(ruta):
+    return json.loads(Path(ruta).read_text(encoding="utf-8"))
+
+
+def guardar_entorno():
+    """BIOS_resultados/entorno.txt: versión de Python y pip freeze."""
+    RUTA_RESULTADOS.mkdir(exist_ok=True)
+    freeze = subprocess.run([sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True).stdout
+    texto = (f"# Fecha: {datetime.now():%Y-%m-%d %H:%M}\n# Python {sys.version}\n"
+             f"# {platform.platform()}\n# Ejecutable: {sys.executable}\n\n{freeze}")
+    (RUTA_RESULTADOS / "entorno.txt").write_text(texto, encoding="utf-8")
+    print(f"Versiones guardadas en {RUTA_RESULTADOS / 'entorno.txt'}")
+
+
+def registrar_experimento(fila):
+    """Agrega (o reemplaza, si ya existe con ese nombre) una fila en resultados_experimentos.csv."""
+    RUTA_RESULTADOS.mkdir(exist_ok=True)
+    nueva = pd.DataFrame([fila])
+    if CSV_EXPERIMENTOS.exists():
+        viejo = pd.read_csv(CSV_EXPERIMENTOS)
+        viejo = viejo[viejo["experimento"] != fila["experimento"]]
+        nueva = pd.concat([viejo, nueva], ignore_index=True)
+    nueva.to_csv(CSV_EXPERIMENTOS, index=False)
+
+
+def tabla_experimentos():
+    return pd.read_csv(CSV_EXPERIMENTOS) if CSV_EXPERIMENTOS.exists() else pd.DataFrame()
+
+
+def _fila(nombre_exp, modelo, params, umbral, ious, dices, t_ent, t_pred, descripcion, limpieza=None):
+    fila = {"experimento": nombre_exp, "fecha": f"{datetime.now():%Y-%m-%d %H:%M}", "semilla": SEMILLA,
+            "modelo": modelo, "params": json.dumps(params, ensure_ascii=False, default=_json),
+            "umbral": umbral,
+            "limpieza": json.dumps(limpieza, ensure_ascii=False) if limpieza else "",
+            "iou_media": float(np.mean(ious)), "iou_desv": float(np.std(ious)),
+            "dice_media": float(np.mean(dices)), "dice_desv": float(np.std(dices))}
+    fila.update({f"iou_pliegue_{k}": float(v) for k, v in enumerate(ious)})
+    fila.update({f"dice_pliegue_{k}": float(v) for k, v in enumerate(dices)})
+    fila.update({"entrenar_s": t_ent, "predecir_s": t_pred, "descripcion": descripcion})
+    return fila
+
+
+def _ya_existe(nombre_exp):
+    t = tabla_experimentos()
+    return (not t.empty and nombre_exp in set(t["experimento"])
+            and (RUTA_SELECCION / nombre_exp / "config.json").exists())
+
+
+def _curvas(carpeta, titulo, x, ious_pliegue, dices_pliegue, elegido, etiqueta_x):
+    fig, ejes = plt.subplots(1, 2, figsize=(12, 4))
+    for eje, curvas, nombre in [(ejes[0], ious_pliegue, "IoU"), (ejes[1], dices_pliegue, "Dice")]:
+        for k, c in enumerate(curvas):
+            eje.plot(x, c, lw=1, alpha=0.5, label=f"pliegue {k}")
+        eje.plot(x, np.mean(curvas, axis=0), lw=2.5, color="black", label="media")
+        eje.axvline(elegido, color="red", ls="--", label=f"elegido = {elegido:.2f}")
+        eje.set_xlabel(etiqueta_x); eje.set_ylabel(f"{nombre} medio por foto"); eje.grid(alpha=0.3)
+    ejes[0].legend(fontsize=8)
+    fig.suptitle(titulo)
+    fig.tight_layout()
+    fig.savefig(carpeta / "curvas.png", dpi=110)
+    plt.close(fig)
+
+
+def ejecutar_experimento(nombre_exp, modelo, params, datos, pliegues, descripcion="", repetir=False):
+    """Validación cruzada agrupada de un modelo con unos hiperparámetros.
+
+    Guarda en BIOS_resultados/seleccion/<nombre_exp>/: config.json, metricas_por_imagen.csv,
+    curvas.png y mapas_val.npz (probabilidades de validación, para elegir la limpieza),
+    y agrega una fila a resultados_experimentos.csv. Si el experimento ya existe se lee
+    de disco en vez de repetirlo (a menos que repetir=True)."""
+    carpeta = RUTA_SELECCION / nombre_exp
+    if not repetir and _ya_existe(nombre_exp):
+        print(f"[{nombre_exp}] ya ejecutado: se lee de {carpeta}")
+        return leer_json(carpeta / "config.json")
+
+    carpeta.mkdir(parents=True, exist_ok=True)
+    params = dict(PARAMS_BASE[modelo] if params is None else params)
+    knn = modelo == "k-NN"
+    conteos_pliegue, mapas = [], {}
+    t_ent = t_pred = 0.0
+    for i, (ent, val) in enumerate(pliegues):
+        t0 = time.time()
+        m = entrenar(modelo, params, datos, ent, SEMILLA + i)
+        t_ent += time.time() - t0
+        t0 = time.time()
+        cont = {}
+        for n in val:
+            sel = datos.validos[n] & REJILLA if knn else datos.validos[n]
+            mapa = mapa_probabilidad(m, datos.X[n], sel)
+            cont[n] = conteos(mapa[sel], datos.mascaras[n][sel], BORDES_PROB)
+            if not knn:
+                mapas[n] = np.round(mapa * 255).astype(np.uint8)
+        t_pred += time.time() - t0
+        conteos_pliegue.append(cont)
+        print(f"[{nombre_exp}] pliegue {i}: listo ({time.time() - t0:.0f} s prediciendo)")
+
+    # Umbral: el que da el mejor IoU medio, promediando las 5 rondas
+    curvas = {n: iou_dice_por_umbral(*c) for cont in conteos_pliegue for n, c in cont.items()}
+    iou_p = np.array([np.mean([curvas[n][0] for n in cont], axis=0) for cont in conteos_pliegue])
+    dice_p = np.array([np.mean([curvas[n][1] for n in cont], axis=0) for cont in conteos_pliegue])
+    k = int(iou_p.mean(axis=0).argmax())
+    umbral = float(BORDES_PROB[k])
+
+    por_imagen = pd.DataFrame([{"foto": n, "lugar": datos.tabla.loc[n, "escena"],
+                                "fold": int(datos.tabla.loc[n, "fold"]),
+                                "iou": curvas[n][0][k], "dice": curvas[n][1][k]}
+                               for cont in conteos_pliegue for n in cont])
+    por_imagen.to_csv(carpeta / "metricas_por_imagen.csv", index=False)
+    if mapas:
+        np.savez_compressed(carpeta / "mapas_val.npz", **mapas)
+    _curvas(carpeta, f"{nombre_exp} ({modelo})", BORDES_PROB[:-1], iou_p, dice_p, umbral, "umbral de probabilidad")
+
+    fila = _fila(nombre_exp, modelo, params, umbral, iou_p[:, k], dice_p[:, k],
+                 t_ent / len(pliegues), t_pred / len(pliegues), descripcion)
+    registrar_experimento(fila)
+    config = {"experimento": nombre_exp, "tipo": "modelo", "modelo": modelo, "params": params,
+              "umbral": umbral, "semilla": SEMILLA, "descripcion": descripcion,
+              "muestreo": {"max_iguana_por_foto": MAX_IGUANA_POR_FOTO, "fondo_por_foto": FONDO_POR_FOTO,
+                           "muestra_knn": MUESTRA_KNN if knn else None},
+              "evaluacion": "rejilla 1 de cada 2 filas y columnas" if knn else "todos los píxeles válidos",
+              "resolucion": [ANCHO, ALTO], "entradas": NOMBRES,
+              "pliegues": {int(datos.tabla.loc[v[0], "fold"]): v for _, v in pliegues},
+              "iou_media": fila["iou_media"], "iou_desv": fila["iou_desv"],
+              "dice_media": fila["dice_media"], "dice_desv": fila["dice_desv"],
+              "iou_pliegues": list(iou_p[:, k]), "dice_pliegues": list(dice_p[:, k])}
+    guardar_json(carpeta / "config.json", config)
+    print(f"[{nombre_exp}] IoU {fila['iou_media']:.3f} ± {fila['iou_desv']:.3f} | "
+          f"Dice {fila['dice_media']:.3f} ± {fila['dice_desv']:.3f} | umbral {umbral:.2f}")
+    return config
+
+
+# ---------------------------------------------------------------------------
+# Referencias: regla de color y "marcar todo"
+# ---------------------------------------------------------------------------
+RANGOS_COLOR = {"R": (0, 1), "G": (0, 1), "B": (0, 1), "H": (0, 1), "S": (0, 1), "V": (0, 1),
+                "L": (0, 100), "a": (-128, 128), "b": (-128, 128)}
+N_CAJAS_COLOR = 64
+
+
+def aplicar_regla(x, valido, regla):
+    valor = np.asarray(x[..., NOMBRES.index(regla["canal"])], dtype=np.float32)
+    pred = valor >= regla["umbral"] if regla["sentido"] == "mayor" else valor < regla["umbral"]
+    return pred & valido
+
+
+def ejecutar_regla_color(datos, pliegues, nombre_exp="regla_color", repetir=False):
+    """'Si un solo canal de color pasa cierto valor, es iguana': 9 canales x 2 sentidos x 64 valores."""
+    carpeta = RUTA_SELECCION / nombre_exp
+    if not repetir and _ya_existe(nombre_exp):
+        print(f"[{nombre_exp}] ya ejecutado: se lee de {carpeta}")
+        return leer_json(carpeta / "config.json")
+    carpeta.mkdir(parents=True, exist_ok=True)
+    fotos_dev = [n for _, val in pliegues for n in val]
+    cont = {}
+    for n in fotos_dev:
+        v = datos.validos[n]
+        for j, canal in enumerate(NOMBRES[:9]):
+            bordes = np.linspace(*RANGOS_COLOR[canal], N_CAJAS_COLOR + 1)
+            cont[(n, canal)] = conteos(np.asarray(datos.X[n][..., j], np.float32)[v], datos.mascaras[n][v], bordes)
+
+    mejor = None
+    for canal in NOMBRES[:9]:
+        for sentido in ("mayor", "menor"):
+            curvas = {n: iou_dice_por_umbral(*cont[(n, canal)], sentido) for n in fotos_dev}
+            iou_p = np.array([np.mean([curvas[n][0] for n in val], axis=0) for _, val in pliegues])
+            k = int(iou_p.mean(axis=0).argmax())
+            if mejor is None or iou_p.mean(axis=0)[k] > mejor["valor"]:
+                dice_p = np.array([np.mean([curvas[n][1] for n in val], axis=0) for _, val in pliegues])
+                mejor = {"canal": canal, "sentido": sentido, "k": k, "valor": iou_p.mean(axis=0)[k],
+                         "iou_p": iou_p, "dice_p": dice_p, "curvas": curvas}
+    bordes = np.linspace(*RANGOS_COLOR[mejor["canal"]], N_CAJAS_COLOR + 1)
+    k = mejor["k"]
+    regla = {"canal": mejor["canal"], "sentido": mejor["sentido"], "umbral": float(bordes[k])}
+
+    por_imagen = pd.DataFrame([{"foto": n, "lugar": datos.tabla.loc[n, "escena"],
+                                "fold": int(datos.tabla.loc[n, "fold"]),
+                                "iou": mejor["curvas"][n][0][k], "dice": mejor["curvas"][n][1][k]}
+                               for n in fotos_dev])
+    por_imagen.to_csv(carpeta / "metricas_por_imagen.csv", index=False)
+    _curvas(carpeta, f"Regla de color: iguana si {regla['canal']} "
+                     f"{'>=' if regla['sentido'] == 'mayor' else '<'} umbral",
+            bordes[:-1], mejor["iou_p"], mejor["dice_p"], regla["umbral"], f"valor de {regla['canal']}")
+    fila = _fila(nombre_exp, "Regla de color", regla, regla["umbral"],
+                 mejor["iou_p"][:, k], mejor["dice_p"][:, k], 0.0, 0.0, "referencia sin ML")
+    registrar_experimento(fila)
+    config = {"experimento": nombre_exp, "tipo": "regla_color", "regla": regla,
+              "iou_media": fila["iou_media"], "iou_desv": fila["iou_desv"],
+              "dice_media": fila["dice_media"], "dice_desv": fila["dice_desv"],
+              "iou_pliegues": list(mejor["iou_p"][:, k]), "dice_pliegues": list(mejor["dice_p"][:, k])}
+    guardar_json(carpeta / "config.json", config)
+    signo = ">=" if regla["sentido"] == "mayor" else "<"
+    print(f"Regla elegida: iguana si {regla['canal']} {signo} {regla['umbral']:.3f} "
+          f"(IoU {fila['iou_media']:.3f} ± {fila['iou_desv']:.3f})")
+    return config
+
+
+def ejecutar_marcar_todo(datos, pliegues, nombre_exp="marcar_todo"):
+    """Piso trivial: toda la foto es iguana. Un modelo que no lo supera no aprendió nada."""
+    ious, dices = [], []
+    for _, val in pliegues:
+        ious.append(np.mean([datos.mascaras[n][datos.validos[n]].mean() for n in val]))
+        dices.append(np.mean([dice(datos.validos[n], datos.mascaras[n] & datos.validos[n]) for n in val]))
+    registrar_experimento(_fila(nombre_exp, "Marcar todo", {}, np.nan, ious, dices, 0.0, 0.0, "referencia trivial"))
+    print(f"Marcar todo: IoU {np.mean(ious):.3f} ± {np.std(ious):.3f}")
+    return {"iou_media": float(np.mean(ious)), "iou_desv": float(np.std(ious))}
+
+
+# ---------------------------------------------------------------------------
+# Búsqueda de la limpieza sobre los mapas de validación de un experimento
+# ---------------------------------------------------------------------------
+def buscar_limpieza(nombre_exp, datos, pliegues, repetir=False):
+    nombre_l = f"{nombre_exp}+limpieza"
+    carpeta = RUTA_SELECCION / nombre_l
+    if not repetir and _ya_existe(nombre_l):
+        print(f"[{nombre_l}] ya ejecutado: se lee de {carpeta}")
+        return leer_json(carpeta / "config.json")
+    base = leer_json(RUTA_SELECCION / nombre_exp / "config.json")
+    ruta_mapas = RUTA_SELECCION / nombre_exp / "mapas_val.npz"
+    if not ruta_mapas.exists():
+        print(f"{nombre_exp} no tiene mapas completos (k-NN se evalúa en rejilla): no se busca limpieza.")
+        return None
+    carpeta.mkdir(parents=True, exist_ok=True)
+    mapas = np.load(ruta_mapas)
+    mapas = {n: mapas[n].astype(np.float32) / 255 for n in mapas.files}
+
+    filas, detalle = [], {}
+    t0 = time.time()
+    for u in UMBRALES_LIMPIEZA:
+        for a in AREAS_LIMPIEZA:
+            metr = {}
+            for _, val in pliegues:
+                for n in val:
+                    v = datos.validos[n]
+                    p = limpiar(mapas[n] >= u, v, a)[v]
+                    metr[n] = (iou(p, datos.mascaras[n][v]), dice(p, datos.mascaras[n][v]))
+            ious = [np.mean([metr[n][0] for n in val]) for _, val in pliegues]
+            dices = [np.mean([metr[n][1] for n in val]) for _, val in pliegues]
+            filas.append({"umbral": float(u), "area_min": str(a), "iou_media": np.mean(ious),
+                          "iou_desv": np.std(ious), "dice_media": np.mean(dices)})
+            detalle[(float(u), str(a))] = (ious, dices, metr)
+    tabla = pd.DataFrame(filas).sort_values("iou_media", ascending=False)
+    tabla.to_csv(carpeta / "busqueda_limpieza.csv", index=False)
+    mejor = tabla.iloc[0]
+    area = "mayor" if mejor["area_min"] == "mayor" else int(mejor["area_min"])
+    limpieza = {"umbral": float(mejor["umbral"]), "area_min": area}
+    ious, dices, metr = detalle[(float(mejor["umbral"]), str(mejor["area_min"]))]
+
+    pd.DataFrame([{"foto": n, "lugar": datos.tabla.loc[n, "escena"], "fold": int(datos.tabla.loc[n, "fold"]),
+                   "iou": metr[n][0], "dice": metr[n][1]} for _, val in pliegues for n in val]
+                 ).to_csv(carpeta / "metricas_por_imagen.csv", index=False)
+
+    piv = tabla.pivot(index="umbral", columns="area_min", values="iou_media")[[str(a) for a in AREAS_LIMPIEZA]]
+    fig, eje = plt.subplots(figsize=(7, 5))
+    im = eje.imshow(piv.values, aspect="auto", cmap="viridis")
+    eje.set_xticks(range(len(piv.columns)), piv.columns); eje.set_yticks(range(len(piv.index)), piv.index)
+    eje.set_xlabel("área mínima (px)"); eje.set_ylabel("umbral"); fig.colorbar(im, label="IoU medio")
+    eje.set_title(f"Limpieza de {nombre_exp}")
+    fig.tight_layout(); fig.savefig(carpeta / "curvas.png", dpi=110); plt.close(fig)
+
+    fila = _fila(nombre_l, base["modelo"], base["params"], limpieza["umbral"], ious, dices,
+                 0.0, (time.time() - t0) / len(pliegues), f"limpieza sobre {nombre_exp}", limpieza)
+    registrar_experimento(fila)
+    config = dict(base, experimento=nombre_l, tipo="modelo+limpieza", limpieza=limpieza,
+                  experimento_base=nombre_exp, iou_media=fila["iou_media"], iou_desv=fila["iou_desv"],
+                  dice_media=fila["dice_media"], dice_desv=fila["dice_desv"],
+                  iou_pliegues=list(ious), dice_pliegues=list(dices))
+    guardar_json(carpeta / "config.json", config)
+    print(f"[{nombre_l}] IoU {fila['iou_media']:.3f} ± {fila['iou_desv']:.3f} "
+          f"(umbral {limpieza['umbral']}, area_min {limpieza['area_min']}) | "
+          f"sin limpieza: {base['iou_media']:.3f} ± {base['iou_desv']:.3f}")
+    return config
+
+
+# ---------------------------------------------------------------------------
+# Figuras
+# ---------------------------------------------------------------------------
+def superponer(rgb, pred=None, verdad=None, alpha=0.5):
+    """Foto con la predicción en rojo y la máscara humana en contorno verde."""
+    salida = rgb.astype(np.float32).copy()
+    if pred is not None:
+        salida[pred] = (1 - alpha) * salida[pred] + alpha * np.array([255, 0, 0])
+    if verdad is not None:
+        borde = verdad & ~ndimage.binary_erosion(verdad, iterations=2)
+        salida[borde] = [0, 255, 0]
+    return salida.astype(np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# Datalake: huellas, catálogo y fotos subidas
+# ---------------------------------------------------------------------------
+# Zonas:
+#   crudo     -> caché de kagglehub (dataset v3, no se modifica)
+#   curado    -> BIOS_por_escenas/ (imágenes por partición + particion_escenas.csv + catalogo.csv)
+#   derivado  -> caracteristicas/ y BIOS_resultados/
+#   subidas   -> BIOS_subidas/ (fotos nuevas de la interfaz, su máscara y registro_subidas.csv)
+def md5(contenido: bytes) -> str:
+    """Huella exacta del archivo: dos archivos con el mismo md5 son la misma foto byte a byte."""
+    return hashlib.md5(contenido).hexdigest()
+
+
+def huella_visual(img, lado=16) -> str:
+    """Huella de 256 bits (hex): la foto en gris a 16x16, cada bit = píxel más claro que la media.
+    Fotos casi iguales (recomprimidas, redimensionadas) difieren en pocos bits."""
+    g = np.asarray(img.convert("L").resize((lado, lado), Image.BOX), dtype=float)
+    bits = (g > g.mean()).ravel()
+    return np.packbits(bits).tobytes().hex()
+
+
+def distancia_huellas(a: str, b: str) -> int:
+    """Número de bits distintos entre dos huellas visuales (0 = idénticas)."""
+    return bin(int(a, 16) ^ int(b, 16)).count("1")
+
+
+def cargar_catalogo():
+    """Catálogo del dataset (cuaderno 01): una fila por foto con lugar, partición y huellas.
+    None si no existe."""
+    if not CATALOGO.exists():
+        return None
+    return pd.read_csv(CATALOGO, dtype={"numero": str, "md5": str, "huella": str})
+
+
+def buscar_en_catalogo(contenido: bytes, catalogo):
+    """¿La foto ya está en el dataset? Devuelve la foto más parecida del catálogo con
+    tipo 'exacta' (mismo md5), 'casi igual' (<= DIST_CASI_IGUAL bits) o 'nueva'."""
+    huella = huella_visual(Image.open(io.BytesIO(contenido)))
+    resultado = {"md5": md5(contenido), "huella": huella, "tipo": "nueva"}
+    if catalogo is None or catalogo.empty:
+        return resultado
+    distancias = catalogo["huella"].map(lambda h: distancia_huellas(h, huella))
+    k = distancias.idxmin()
+    fila = catalogo.loc[k]
+    resultado.update(foto_parecida=fila["numero"], lugar=fila["lugar"], particion=fila["particion"],
+                     distancia=int(distancias[k]))
+    if (catalogo["md5"] == resultado["md5"]).any():
+        fila = catalogo[catalogo["md5"] == resultado["md5"]].iloc[0]
+        resultado.update(tipo="exacta", foto_parecida=fila["numero"], lugar=fila["lugar"],
+                         particion=fila["particion"], distancia=0)
+    elif resultado["distancia"] <= DIST_CASI_IGUAL:
+        resultado["tipo"] = "casi igual"
+    return resultado
+
+
+def cargar_subidas():
+    if not REGISTRO_SUBIDAS.exists():
+        return pd.DataFrame()
+    return pd.read_csv(REGISTRO_SUBIDAS, dtype={"md5": str, "foto_parecida": str})
+
+
+def guardar_subida(contenido: bytes, nombre_archivo: str, pred, busqueda: dict, ajustes: dict):
+    """Guarda una foto subida en BIOS_subidas/ con su máscara predicha y una fila en el registro.
+    La foto se identifica por su md5: si se vuelve a subir, no se duplica, se actualiza su fila.
+    Las subidas no entran al entrenamiento ni a la prueba; para usarlas hay que anotar la
+    máscara a mano y asignarles un lugar (ver README, sección Datalake)."""
+    clave = busqueda["md5"]
+    formato = (Image.open(io.BytesIO(contenido)).format or "png").lower()
+    extension = {"jpeg": "jpg"}.get(formato, formato)
+    (RUTA_SUBIDAS / "Imgs").mkdir(parents=True, exist_ok=True)
+    (RUTA_SUBIDAS / "Pred").mkdir(parents=True, exist_ok=True)
+    (RUTA_SUBIDAS / "Imgs" / f"{clave}.{extension}").write_bytes(contenido)
+    Image.fromarray((pred * 255).astype(np.uint8)).save(RUTA_SUBIDAS / "Pred" / f"{clave}.png")
+
+    fila = {"md5": clave, "fecha": datetime.now().isoformat(timespec="seconds"),
+            "archivo_original": nombre_archivo, "imagen": f"Imgs/{clave}.{extension}",
+            "mascara_predicha": f"Pred/{clave}.png", "huella": busqueda["huella"],
+            "coincidencia": busqueda["tipo"], "foto_parecida": busqueda.get("foto_parecida", ""),
+            "distancia": busqueda.get("distancia", ""),
+            # lugar: si es una foto del dataset se hereda; si no, queda por asignar
+            "lugar": busqueda.get("lugar", "") if busqueda["tipo"] != "nueva" else "por asignar",
+            "pct_iguana": round(100 * float(pred.mean()), 3), **ajustes}
+    registro = cargar_subidas()
+    if not registro.empty:
+        registro = registro[registro["md5"] != clave]
+    registro = pd.concat([registro, pd.DataFrame([fila])], ignore_index=True)
+    registro.to_csv(REGISTRO_SUBIDAS, index=False)
+    return fila

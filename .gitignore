@@ -1,0 +1,61 @@
+# =====================================================================
+# Datos: no se suben (se descargan de Kaggle v3 con el cuaderno 01)
+# =====================================================================
+BIOS_por_escenas/BIOS_RGB/
+BIOS_por_escenas/BIOS_RGBT/
+# Sí se suben: particion_escenas.csv, revision_bordes.csv, catalogo.csv y figuras_revision/
+
+# Caché de kagglehub si se configura dentro del proyecto
+.cache/
+kagglehub/
+
+# Características por píxel (~2,6 GB; se recalculan con el cuaderno 02)
+caracteristicas/
+
+# Zona de subidas del datalake: fotos de usuarios (datos privados)
+BIOS_subidas/
+
+# =====================================================================
+# Resultados pesados: se regeneran (el modelo se publica en Hugging Face)
+# =====================================================================
+*.joblib
+*.npy
+*.npz
+# Sí se suben: entorno.txt, resultados_experimentos.csv, config.json, metricas_por_imagen.csv,
+# curvas.png, config_final.json y prueba_final/
+
+# =====================================================================
+# Copias generadas para el Space de Hugging Face (se suben con preparar_hf_space.py)
+# =====================================================================
+hf_space/funciones.py
+hf_space/interfaz.py
+hf_space/BIOS_resultados/
+hf_space/BIOS_por_escenas/
+
+# =====================================================================
+# Python, Jupyter y herramientas
+# =====================================================================
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+*.log
+
+# Entornos (se recrean con environment.yml)
+.venv/
+venv/
+
+# Secretos y credenciales
+.env
+.env.*
+.streamlit/secrets.toml
+kaggle.json
+.huggingface/
+
+# Editor y sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
