@@ -7,7 +7,8 @@ Ejecutar (con el entorno de Miniconda iguanas-ml):
 Usa BIOS_resultados/modelo_final.joblib (fase B del cuaderno 03).
 - Fotos de desarrollo: siempre disponibles, con su máscara humana.
 - Fotos de prueba: solo después de la prueba final (prueba_final/registro.json), para no mirarlas antes.
-- Imagen propia: cualquier foto (mejor 4:3); se lleva a 512 x 384 como las del dataset.
+- Imagen propia: cualquier foto; se lleva a la resolución con la que se entrenó el modelo
+  (512x384, guardada en config_final.json).
   Se compara con catalogo.csv (¿ya está en el dataset? ¿en qué partición?) y se puede guardar
   con su máscara predicha en BIOS_subidas/ (zona de subidas del datalake).
 """
@@ -51,7 +52,7 @@ EN_SPACE = bool(os.environ.get("SPACE_ID"))
 
 @st.cache_data(max_entries=8)
 def procesar(contenido: bytes):
-    """Bytes de una imagen -> rgb 512x384, máscara de validez y las 45 entradas."""
+    """Bytes de una imagen -> rgb a la resolución del modelo, máscara de validez y las 45 entradas."""
     rgb, valido = F.preparar_imagen(Image.open(io.BytesIO(contenido)))
     return rgb, valido, F.entradas(rgb)
 
@@ -69,6 +70,9 @@ if not F.MODELO_FINAL.exists():
 
 paquete = cargar_paquete()
 config = paquete["config"]
+# La foto se prepara igual que en el entrenamiento (resolución y filtros de config_final.json)
+F.configurar(resolucion=config.get("resolucion", F.RESOLUCION),
+             escalar_filtros=config.get("filtros_escalados", F.ESCALAR_FILTROS))
 modelos = {f"{config['modelo']} (elegido)": (paquete["modelo"], config["umbral"])}
 for nombre, m in paquete["comparadores"].items():
     modelos[nombre] = (m, config["comparadores"][nombre]["umbral"])
@@ -104,7 +108,7 @@ with st.sidebar:
             titulo = archivo.name
         archivo_gt = st.file_uploader("Máscara humana (opcional, blanco = iguana)", type=["png", "jpg"])
         if archivo_gt is not None:
-            verdad = np.array(Image.open(archivo_gt).convert("L").resize((F.ANCHO, F.ALTO), Image.NEAREST)) > 127
+            verdad = np.array(Image.open(archivo_gt).convert("L")) > 127
 
     st.header("Modelo")
     nombre_modelo = st.selectbox("Modelo", list(modelos))
@@ -126,6 +130,8 @@ if contenido is None:
 with st.spinner("Calculando entradas y probabilidades..."):
     rgb, valido, _ = procesar(contenido)
     mapa = probabilidad(modelo, nombre_modelo, contenido)
+if verdad is not None and verdad.shape != valido.shape:      # la máscara se lleva al tamaño de la foto
+    verdad = np.array(Image.fromarray(verdad).resize((valido.shape[1], valido.shape[0]), Image.NEAREST))
 
 limpieza = {"umbral": umbral, "area_min": area_min if area_min == "mayor" else int(area_min)} if usar_limpieza else None
 pred = F.segmentar(mapa, valido, umbral, limpieza)
@@ -149,7 +155,8 @@ if (~valido).any():
 
 buffer = io.BytesIO()
 Image.fromarray((pred * 255).astype(np.uint8)).save(buffer, format="PNG")
-st.download_button("Descargar máscara (PNG 512×384)", buffer.getvalue(), file_name="mascara_iguana.png")
+st.download_button(f"Descargar máscara (PNG {pred.shape[1]}×{pred.shape[0]})", buffer.getvalue(),
+                   file_name="mascara_iguana.png")
 
 # ---------------------------------------------------------------- datalake
 if origen == "Subir imagen":

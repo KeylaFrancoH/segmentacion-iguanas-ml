@@ -41,7 +41,7 @@ from sklearn.naive_bayes import GaussianNB
 PROYECTO = Path(__file__).resolve().parent
 RUTA_DATOS = PROYECTO / "BIOS_por_escenas"
 BIOS = RUTA_DATOS / "BIOS_RGB"
-RUTA_CARACT = PROYECTO / "caracteristicas"
+RUTA_CARACT = PROYECTO / "caracteristicas"       # configurar() lo cambia a caracteristicas/<etiqueta>
 RUTA_RESULTADOS = PROYECTO / "BIOS_resultados"
 RUTA_SELECCION = RUTA_RESULTADOS / "seleccion"
 RUTA_PRUEBA = RUTA_RESULTADOS / "prueba_final"
@@ -58,17 +58,65 @@ FUENTE_DATASET = "kaggle hvelesaca/iguanadataset v3"
 DIST_CASI_IGUAL = 10            # bits distintos (de 256) para considerar dos fotos casi iguales
 
 SEMILLA = 42
-ANCHO, ALTO = 512, 384          # resolución de trabajo
 N_PLIEGUES = 5
+# Los tamaños medidos en píxeles (filtros de las entradas, limpieza, contexto, margen de la
+# iguana) se definieron a 512 px de ancho; a otra resolución se escalan con el ancho de la foto
+# para cubrir la misma zona de la escena.
+ANCHO_REF = 512
+# Una foto subida más grande que el dataset se achica hasta 1440 px de lado mayor.
+LADO_MAX = 1440
+
+# Configuración de las entradas (ver configurar). La elegida es 512x384 sin aumento: las pruebas
+# a resolución original y con aumento de datos no la superaron (BIOS_resultados/pruebas/).
+RESOLUCION = (512, 384)         # "original" (1440x1080 o 640x480) o (ancho, alto)
+ESCALAR_FILTROS = True          # escalar los filtros de las entradas con el ancho de la foto
+# Aumento de datos: solo para las fotos de entrenamiento (nunca validación ni prueba).
+# Cada foto de desarrollo tiene AUMENTOS variantes de luz y color: <foto>_a1, <foto>_a2.
+AUMENTOS = 0
+
+
+def configurar(resolucion=None, aumentos=None, escalar_filtros=None):
+    """Cambia la resolución, el aumento o el escalado de filtros. Cada combinación guarda sus
+    características en su propia carpeta caracteristicas/<etiqueta>/, así no se mezclan."""
+    global RESOLUCION, AUMENTOS, ESCALAR_FILTROS, RUTA_CARACT, ANCHO, ALTO
+    if resolucion is not None:
+        RESOLUCION = resolucion if resolucion == "original" else tuple(resolucion)
+    if aumentos is not None:
+        AUMENTOS = int(aumentos)
+    if escalar_filtros is not None:
+        ESCALAR_FILTROS = bool(escalar_filtros)
+    # ANCHO, ALTO: tamaño fijo de trabajo (None con resolución original, que varía por foto)
+    ANCHO, ALTO = (None, None) if RESOLUCION == "original" else RESOLUCION
+    RUTA_CARACT = PROYECTO / "caracteristicas" / etiqueta_config()
+    return etiqueta_config()
+
+
+def etiqueta_config():
+    res = "original" if RESOLUCION == "original" else f"{RESOLUCION[0]}x{RESOLUCION[1]}"
+    return f"{res}_aum{AUMENTOS}" + ("_filtros_escalados" if ESCALAR_FILTROS and RESOLUCION == "original" else "")
+
+
+configurar()
 
 # Muestreo de píxeles para entrenar
 MAX_IGUANA_POR_FOTO = 3000
 FONDO_POR_FOTO = 3000
 MUESTRA_KNN = 10000             # k-NN es lento: se entrena con una muestra más pequeña
 
-# k-NN se evalúa en la validación cruzada solo en 1 de cada 2 filas y columnas
-REJILLA = np.zeros((ALTO, ANCHO), bool)
-REJILLA[::2, ::2] = True
+
+
+def escala(forma):
+    """Cuántas veces más ancha es la foto que la referencia de 512 px."""
+    return forma[1] / ANCHO_REF
+
+
+def rejilla(forma):
+    """k-NN es lento: en la validación cruzada se evalúa en una rejilla regular con unos
+    256x192 puntos por foto (1 de cada 2 píxeles a 512 de ancho, 1 de cada 6 a 1440)."""
+    paso = max(1, round(2 * escala(forma)))
+    r = np.zeros(forma, bool)
+    r[::paso, ::paso] = True
+    return r
 
 BORDES_PROB = np.linspace(0, 1, 101)    # umbrales 0 %, 1 %, ..., 100 %
 
@@ -108,26 +156,32 @@ def cargar_tabla():
 # ---------------------------------------------------------------------------
 def mascara_validez(img, negro_exacto=2, min_pixeles=500):
     """True = píxel válido. Quita las franjas negras del registro: píxeles con brillo <= 2
-    que forman una zona pegada al borde de al menos 500 px (mismo criterio del cuaderno 01).
-    Se calcula a tamaño original y luego se lleva a 512 x 384."""
+    que forman una zona pegada al borde de al menos 500 px (mismo criterio del cuaderno 01)."""
     g = np.array(img.convert("L"))
     etiquetas, _ = ndimage.label(g <= negro_exacto)
     tocan_borde = set(np.unique(np.concatenate([etiquetas[0], etiquetas[-1],
                                                 etiquetas[:, 0], etiquetas[:, -1]]))) - {0}
     tamano_comp = np.bincount(etiquetas.ravel())
     invalidas = [k for k in tocan_borde if tamano_comp[k] >= min_pixeles]
-    relleno = Image.fromarray(np.isin(etiquetas, invalidas)).resize((ANCHO, ALTO), Image.NEAREST)
-    return ~np.array(relleno)
+    return ~np.isin(etiquetas, invalidas)
 
 
 def preparar_imagen(img):
-    """Imagen PIL (cualquier tamaño) -> (rgb 384x512x3 uint8, válido 384x512 bool)."""
+    """Imagen PIL -> (rgb alto x ancho x 3 uint8, válido alto x ancho bool).
+    Con RESOLUCION = "original" la foto queda a su tamaño (solo si el lado mayor pasa de 1440 px,
+    como en fotos subidas, se achica a 1440 sin deformarla). Con (ancho, alto) se lleva a ese tamaño;
+    la validez se calcula a tamaño original y se achica por vecino más cercano."""
     img = img.convert("RGB")
-    rgb = np.array(img.resize((ANCHO, ALTO), Image.BOX))
-    return rgb, mascara_validez(img)
+    if RESOLUCION != "original":
+        valido = Image.fromarray(mascara_validez(img)).resize(RESOLUCION, Image.NEAREST)
+        return np.array(img.resize(RESOLUCION, Image.BOX)), np.array(valido)
+    if max(img.size) > LADO_MAX:
+        f = LADO_MAX / max(img.size)
+        img = img.resize((round(img.width * f), round(img.height * f)), Image.BOX)
+    return np.array(img), mascara_validez(img)
 
 
-def leer_mascara(ruta, tamano=(ANCHO, ALTO)):
+def leer_mascara(ruta, tamano=None):
     m = Image.open(ruta).convert("L")
     if tamano is not None:
         m = m.resize(tamano, Image.NEAREST)
@@ -145,8 +199,20 @@ NOMBRES = (["R", "G", "B", "H", "S", "V", "L", "a", "b",
            + [f"lbp{k}" for k in range(10)]
            + [f"gabor_f{f}_{t}" for f in (0.1, 0.25) for t in (0, 45, 90, 135)])
 
-KERNELS_GABOR = [gabor_kernel(frequency=f, theta=np.deg2rad(t))
-                 for f in (0.1, 0.25) for t in (0, 45, 90, 135)]
+_KERNELS_GABOR = {}
+
+
+def kernels_gabor(e=1.0):
+    """Kernels de Gabor (2 frecuencias x 4 direcciones); a escala e la frecuencia se divide por e."""
+    e = round(e, 3)
+    if e not in _KERNELS_GABOR:
+        _KERNELS_GABOR[e] = [gabor_kernel(frequency=f / e, theta=np.deg2rad(t))
+                             for f in (0.1, 0.25) for t in (0, 45, 90, 135)]
+    return _KERNELS_GABOR[e]
+
+
+def _impar(x):
+    return max(1, 2 * round((x - 1) / 2) + 1)
 
 
 def variacion_local(x, tam):
@@ -156,78 +222,142 @@ def variacion_local(x, tam):
 
 
 def entradas(rgb):
-    """rgb 384x512x3 uint8 -> 384x512x45 float16."""
+    """rgb alto x ancho x 3 uint8 -> alto x ancho x 45 float16 (a la resolución que llegue).
+    Los tamaños de los filtros están definidos a 512 px de ancho. Con ESCALAR_FILTROS se
+    multiplican por e = ancho / 512 (a 1440 px, e = 2.8): cada entrada mira la misma zona de la
+    escena que a 512, pero con el detalle de la resolución original. A 512 px, e = 1."""
+    e = escala(rgb.shape) if ESCALAR_FILTROS else 1.0
     rgb01 = rgb.astype(np.float32) / 255
     hsv = rgb2hsv(rgb01)
     lab = rgb2lab(rgb01).astype(np.float32)
     L = lab[..., 0]
+    # Bordes y Laplaciano: sobre L suavizado a la escala, y multiplicados por e y e² para que
+    # su magnitud no dependa de la resolución
+    Ls = ndimage.gaussian_filter(L, 0.5 * (e - 1)) if e > 1 else L
     capas = [rgb01[..., 0], rgb01[..., 1], rgb01[..., 2],
              hsv[..., 0], hsv[..., 1], hsv[..., 2],
              lab[..., 0], lab[..., 1], lab[..., 2],
-             ndimage.uniform_filter(L, 7),
-             variacion_local(L, 7),
-             variacion_local(L, 15),
-             np.hypot(ndimage.sobel(L, 0), ndimage.sobel(L, 1)),
-             ndimage.laplace(L)]
+             ndimage.uniform_filter(L, _impar(7 * e)),
+             variacion_local(L, _impar(7 * e)),
+             variacion_local(L, _impar(15 * e)),
+             e * np.hypot(ndimage.sobel(Ls, 0), ndimage.sobel(Ls, 1)),
+             e * e * ndimage.laplace(Ls)]
     for s in (2, 6, 12):                                  # color del entorno a 3 escalas
         for c in range(3):
-            capas.append(ndimage.gaussian_filter(lab[..., c], s))
-    capas.append(variacion_local(L, 31))                  # variación amplia
+            capas.append(ndimage.gaussian_filter(lab[..., c], s * e))
+    capas.append(variacion_local(L, _impar(31 * e)))      # variación amplia
     for c in range(3):                                    # contraste local
-        capas.append(lab[..., c] - ndimage.gaussian_filter(lab[..., c], 20))
-    lbp = local_binary_pattern((L * 2.55).astype(np.uint8), P=8, R=1, method="uniform")
+        capas.append(lab[..., c] - ndimage.gaussian_filter(lab[..., c], 20 * e))
+    lbp = local_binary_pattern((L * 2.55).astype(np.uint8), P=8, R=max(1.0, e), method="uniform")
     for k in range(10):                                   # frecuencia de cada micro-patrón
-        capas.append(ndimage.uniform_filter((lbp == k).astype(np.float32), 15))
+        capas.append(ndimage.uniform_filter((lbp == k).astype(np.float32), _impar(15 * e)))
     L01 = L / 100
-    for kern in KERNELS_GABOR:                            # magnitud de Gabor, suavizada
+    for kern in kernels_gabor(e):                         # magnitud de Gabor, suavizada
         real = fftconvolve(L01, np.real(kern), mode="same")
         imag = fftconvolve(L01, np.imag(kern), mode="same")
-        capas.append(ndimage.gaussian_filter(np.hypot(real, imag), 4))
+        capas.append(ndimage.gaussian_filter(np.hypot(real, imag), 4 * e))
     return np.stack(capas, axis=-1).astype(np.float16)
 
 
 # ---------------------------------------------------------------------------
 # Caché de características en disco (se calculan una sola vez)
 # ---------------------------------------------------------------------------
-def _calcular_una(n, ruta_foto, ruta_mascara):
+def aumentar(rgb, k, semilla):
+    """Variante k de una foto de entrenamiento (aumento de datos). Devuelve (rgb, voltear).
+    k = 1: luz. Gamma 0.8-1.25, contraste ±20 %, brillo ±30 % y espejo horizontal.
+    k = 2: color y sombra. Temperatura de color ±12 % (más cálida o más fría), una sombra en
+           degradado que oscurece hasta 20-45 % un lado de la foto y brillo ±15 %.
+    La máscara y la validez no cambian, salvo el espejo, que se aplica igual a las tres."""
+    g = np.random.default_rng(semilla)
+    x = rgb.astype(np.float32) / 255
+    voltear = False
+    if k == 1:
+        x = x ** g.uniform(0.8, 1.25)
+        media = x.mean()
+        x = (x - media) * g.uniform(0.8, 1.2) + media
+        x = x * g.uniform(0.7, 1.3)
+        voltear = True
+    else:
+        t = g.uniform(-0.12, 0.12)
+        x = x * np.array([1 + t, 1, 1 - t], np.float32)
+        alto, ancho = x.shape[:2]
+        ang = g.uniform(0, 2 * np.pi)
+        yy, xx = np.mgrid[0:alto, 0:ancho].astype(np.float32)
+        d = np.cos(ang) * xx / ancho + np.sin(ang) * yy / alto
+        d = (d - d.min()) / (d.max() - d.min())
+        x = x * (1 - g.uniform(0.2, 0.45) * d)[..., None] * g.uniform(0.85, 1.15)
+    rgb_k = np.round(np.clip(x, 0, 1) * 255).astype(np.uint8)
+    return (rgb_k[:, ::-1] if voltear else rgb_k), voltear
+
+
+def _calcular_una(n, ruta_foto, ruta_mascara, aumentos, calcular, config):
+    """Entradas de una foto (y de sus variantes aumentadas, si es de desarrollo).
+    config: la configuración del proceso principal (los procesos de joblib empiezan con la de fábrica)."""
+    configurar(**config)
     rgb, valido = preparar_imagen(Image.open(ruta_foto))
-    np.save(RUTA_CARACT / f"{n}.npy", entradas(rgb))
-    return n, valido, leer_mascara(ruta_mascara)
+    # Las máscaras del dataset están todas a 1024x768 (la resolución en que se anotaron): se llevan
+    # al tamaño de la foto por vecino más cercano, para que sigan siendo binarias
+    mascara = leer_mascara(ruta_mascara, tamano=(rgb.shape[1], rgb.shape[0]))
+    if calcular:
+        np.save(RUTA_CARACT / f"{n}.npy", entradas(rgb))
+    salida = [(n, valido, mascara)]
+    for k in range(1, aumentos + 1):
+        clave = f"{n}_a{k}"
+        rgb_k, voltear = aumentar(rgb, k, SEMILLA * 1000 + int(n) * 10 + k)
+        if calcular:
+            np.save(RUTA_CARACT / f"{clave}.npy", entradas(rgb_k))
+        v, m = (valido[:, ::-1].copy(), mascara[:, ::-1].copy()) if voltear else (valido, mascara)
+        salida.append((clave, v, m))
+    return salida
 
 
-def calcular_caracteristicas(tabla, forzar=False, n_jobs=-2):
-    """Guarda caracteristicas/<foto>.npy (45 entradas) y caracteristicas/mascaras_validos.npz.
-    Solo calcula las fotos que falten (o todas si forzar=True)."""
+def calcular_caracteristicas(tabla, forzar=False, n_jobs=6):
+    """Guarda caracteristicas/<foto>.npy (45 entradas, tamaño original), las variantes aumentadas
+    <foto>_a1.npy y <foto>_a2.npy de las fotos de desarrollo, y caracteristicas/mascaras_validos.npz.
+    Solo calcula las fotos que falten (o todas si forzar=True). n_jobs=6 porque cada foto de
+    1440x1080 ocupa cerca de 1 GB de memoria mientras se calcula."""
     from joblib import Parallel, delayed
-    RUTA_CARACT.mkdir(exist_ok=True)
-    info = {"nombres": NOMBRES, "ancho": ANCHO, "alto": ALTO}
+    RUTA_CARACT.mkdir(parents=True, exist_ok=True)
+    config = {"resolucion": RESOLUCION, "aumentos": AUMENTOS, "escalar_filtros": ESCALAR_FILTROS}
+    info = {"nombres": NOMBRES, "resolucion": RESOLUCION if RESOLUCION == "original" else list(RESOLUCION), "lado_max": LADO_MAX,
+            "aumentos": AUMENTOS, "version_aumentos": 1, "escalar_filtros": ESCALAR_FILTROS}
     ruta_info = RUTA_CARACT / "info.json"
     if ruta_info.exists() and json.loads(ruta_info.read_text(encoding="utf-8")) != info:
-        print("Las características guardadas usan otras entradas o resolución: se recalculan.")
+        print("Las características guardadas usan otras entradas, resolución o aumentos: se recalculan.")
         forzar = True
     ruta_mv = RUTA_CARACT / "mascaras_validos.npz"
-    faltan = [n for n in tabla.index if forzar or not (RUTA_CARACT / f"{n}.npy").exists()]
+    aumentos = {n: AUMENTOS if tabla.loc[n, "conjunto"] == "desarrollo" else 0 for n in tabla.index}
+    claves = {n: [n] + [f"{n}_a{k}" for k in range(1, aumentos[n] + 1)] for n in tabla.index}
+    faltan = {n for n in tabla.index
+              if forzar or not all((RUTA_CARACT / f"{c}.npy").exists() for c in claves[n])}
     if not faltan and ruta_mv.exists():
         print(f"Características ya calculadas ({len(tabla)} fotos) en {RUTA_CARACT}")
         return
     t0 = time.time()
-    res = Parallel(n_jobs=n_jobs)(delayed(_calcular_una)(n, tabla.loc[n, "foto"], tabla.loc[n, "mascara"])
+    res = Parallel(n_jobs=n_jobs)(delayed(_calcular_una)(n, tabla.loc[n, "foto"], tabla.loc[n, "mascara"],
+                                                         aumentos[n], n in faltan, config)
                                   for n in tabla.index)
     mv = {}
-    for n, valido, mascara in res:
-        mv[f"v_{n}"] = valido
-        mv[f"m_{n}"] = mascara
+    for salida in res:
+        for clave, valido, mascara in salida:
+            mv[f"v_{clave}"] = valido
+            mv[f"m_{clave}"] = mascara
     np.savez_compressed(ruta_mv, **mv)
     ruta_info.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"Características de {len(tabla)} fotos calculadas en {time.time() - t0:.0f} s")
+    print(f"Características de {len(faltan)} fotos (y sus variantes) calculadas en {time.time() - t0:.0f} s")
 
 
 @dataclass
 class Datos:
-    tabla: pd.DataFrame          # solo las fotos cargadas
-    X: dict                      # foto -> 384x512x45 (float16, leído desde disco)
-    mascaras: dict               # foto -> 384x512 bool (True = iguana)
-    validos: dict                # foto -> 384x512 bool (True = píxel válido)
+    tabla: pd.DataFrame          # solo las fotos cargadas (originales)
+    X: dict                      # foto o variante -> alto x ancho x 45 (float16, leído desde disco)
+    mascaras: dict               # foto o variante -> alto x ancho bool (True = iguana)
+    validos: dict                # foto o variante -> alto x ancho bool (True = píxel válido)
+    variantes: dict              # foto -> [foto_a1, foto_a2] (vacía en las fotos de prueba)
+
+    def con_variantes(self, fotos):
+        """Las fotos de entrenamiento más sus variantes aumentadas."""
+        return [c for n in fotos for c in [n] + self.variantes.get(n, [])]
 
 
 def cargar_datos(conjuntos=("desarrollo",)):
@@ -237,10 +367,13 @@ def cargar_datos(conjuntos=("desarrollo",)):
     calcular_caracteristicas(tabla)
     tabla = tabla[tabla["conjunto"].isin(conjuntos)].copy()
     mv = np.load(RUTA_CARACT / "mascaras_validos.npz")
-    X = {n: np.load(RUTA_CARACT / f"{n}.npy", mmap_mode="r") for n in tabla.index}
-    mascaras = {n: mv[f"m_{n}"] for n in tabla.index}
-    validos = {n: mv[f"v_{n}"] for n in tabla.index}
-    return Datos(tabla, X, mascaras, validos)
+    variantes = {n: [f"{n}_a{k}" for k in range(1, AUMENTOS + 1)] if tabla.loc[n, "conjunto"] == "desarrollo"
+                 else [] for n in tabla.index}
+    claves = [c for n in tabla.index for c in [n] + variantes[n]]
+    X = {c: np.load(RUTA_CARACT / f"{c}.npy", mmap_mode="r") for c in claves}
+    mascaras = {c: mv[f"m_{c}"] for c in claves}
+    validos = {c: mv[f"v_{c}"] for c in claves}
+    return Datos(tabla, X, mascaras, validos, variantes)
 
 
 def crear_pliegues(datos):
@@ -342,15 +475,18 @@ def crear_modelo(nombre, params=None):
 
 
 def muestra_entrenamiento(datos, lista_fotos, semilla):
-    """Hasta 3000 píxeles de iguana y 3000 de fondo (válidos) por foto."""
+    """Hasta 3000 píxeles de iguana y 3000 de fondo (válidos) por foto. Con aumento de datos
+    ese cupo se reparte por igual entre la foto y sus 2 variantes (1000 + 1000 de cada una):
+    el modelo ve más variedad de luz y color con la misma cantidad de filas."""
     g = np.random.default_rng(semilla)
     Xs, ys = [], []
-    for n in lista_fotos:
+    for n in datos.con_variantes(lista_fotos):
+        partes = 1 + len(datos.variantes.get(n.split("_")[0], []))
         v, m = datos.validos[n], datos.mascaras[n]
         iguana = np.flatnonzero((m & v).ravel())
         fondo = np.flatnonzero((~m & v).ravel())
-        iguana = g.choice(iguana, min(len(iguana), MAX_IGUANA_POR_FOTO), replace=False)
-        fondo = g.choice(fondo, min(len(fondo), FONDO_POR_FOTO), replace=False)
+        iguana = g.choice(iguana, min(len(iguana), MAX_IGUANA_POR_FOTO // partes), replace=False)
+        fondo = g.choice(fondo, min(len(fondo), FONDO_POR_FOTO // partes), replace=False)
         planos = np.asarray(datos.X[n]).reshape(-1, len(NOMBRES))
         Xs.append(planos[np.concatenate([iguana, fondo])])
         ys.append(np.concatenate([np.ones(len(iguana)), np.zeros(len(fondo))]))
@@ -382,7 +518,7 @@ def para_cpu(modelo):
 
 
 def mapa_probabilidad(modelo, x, seleccion):
-    """Mapa 384x512 con la probabilidad de iguana en los píxeles seleccionados (0 fuera)."""
+    """Mapa (alto x ancho) con la probabilidad de iguana en los píxeles seleccionados (0 fuera)."""
     if hasattr(modelo, "mapa"):                     # GB mejorado: necesita la foto completa
         return modelo.mapa(x, seleccion)
     mapa = np.zeros(seleccion.shape, np.float32)
@@ -402,13 +538,14 @@ def _contexto(p, sel):
     """Mejora 2. Entradas de contexto a partir del mapa de probabilidad de la etapa 1:
     la probabilidad del píxel, su promedio en el entorno a 4 escalas, el máximo cercano,
     cuánto sobresale de su entorno y su posición dentro de la foto (relativa al máximo y percentil)."""
+    e = escala(p.shape)                        # los tamaños se definieron a 512 px de ancho
     w = sel.astype(np.float32)
     p = np.where(sel, p, 0).astype(np.float32)
     capas = [p]
     for s in (2, 4, 8, 16):                    # promedio ponderado que ignora los píxeles no válidos
-        capas.append(ndimage.gaussian_filter(p, s) / np.maximum(ndimage.gaussian_filter(w, s), 1e-6))
+        capas.append(ndimage.gaussian_filter(p, s * e) / np.maximum(ndimage.gaussian_filter(w, s * e), 1e-6))
     for t in (9, 25):
-        capas.append(ndimage.maximum_filter(p, t))
+        capas.append(ndimage.maximum_filter(p, 2 * round(t * e / 2) + 1))
     capas.append(p - capas[4])
     valores = p[sel]
     capas.append(p / max(float(valores.max()), 1e-6) if valores.size else p)
@@ -429,9 +566,9 @@ def _indices_muestra(mascara_v, g, n_iguana, n_fondo):
 
 def _indices_dificiles(mascara, valido, p, n):
     """Mejora 1b. Los n píxeles de fondo que el modelo más confunde con iguana (mayor probabilidad),
-    sin contar un margen de 3 px alrededor de la iguana, donde la máscara humana es imprecisa."""
+    sin contar un margen alrededor de la iguana (3 px a 512 de ancho), donde la máscara humana es imprecisa."""
     mascara_v = mascara[valido]
-    lejos = ~ndimage.binary_dilation(mascara, iterations=3)[valido]
+    lejos = ~ndimage.binary_dilation(mascara, iterations=max(1, round(3 * escala(mascara.shape))))[valido]
     candidatos = np.flatnonzero(~mascara_v & lejos)
     return candidatos[np.argsort(p[valido][candidatos])[::-1][:n]]
 
@@ -486,31 +623,48 @@ class SegmentadorMejorado:
         return self._gb().fit(np.vstack(Xs), np.concatenate(ys).astype(int))
 
     def fit(self, datos, fotos, semilla):
+        """fotos: las originales de entrenamiento. Sus variantes aumentadas (datos.variantes) se
+        suman a las muestras al azar, repartiendo el cupo de cada foto entre ella y sus variantes."""
         from sklearn.model_selection import GroupKFold
         P = self.params
         g = np.random.default_rng(semilla)
-        base = {n: _indices_muestra(datos.mascaras[n][datos.validos[n]], g,
-                                    MAX_IGUANA_POR_FOTO, P["fondo_por_foto"]) for n in fotos}
 
-        # Mapas fuera de muestra de las fotos de entrenamiento (validación interna por lugares)
+        def muestra(c, partes):
+            return _indices_muestra(datos.mascaras[c][datos.validos[c]], g,
+                                    MAX_IGUANA_POR_FOTO // partes, P["fondo_por_foto"] // partes)
+
+        base, completa = {}, {}
+        for n in fotos:
+            claves = [n] + datos.variantes.get(n, [])
+            for c in claves:
+                base[c] = muestra(c, len(claves))          # cupo repartido entre foto y variantes
+            completa[n] = muestra(n, 1)                     # cupo entero (etapa 2 con contexto)
+
+        # Mapas fuera de muestra de las fotos de entrenamiento (validación interna por lugares;
+        # una foto y sus variantes siempre quedan del mismo lado). Solo de las fotos originales.
         lugares = datos.tabla.loc[fotos, "escena"].to_numpy()
         fuera = {}
         for ent, val in GroupKFold(n_splits=3).split(fotos, groups=lugares):
-            m = self._entrenar_en(datos, [fotos[i] for i in ent], base)
+            m = self._entrenar_en(datos, datos.con_variantes([fotos[i] for i in ent]), base)
             for i in val:
                 n = fotos[i]
                 fuera[n] = self._mapa_etapa(m, datos.X[n], datos.validos[n])
 
         # Mejora 1b: negativos difíciles según los mapas fuera de muestra
-        indices = {n: np.unique(np.concatenate([
-            base[n], _indices_dificiles(datos.mascaras[n], datos.validos[n], fuera[n],
-                                        P["negativos_dificiles"])])) for n in fotos}
+        dificiles = {n: _indices_dificiles(datos.mascaras[n], datos.validos[n], fuera[n],
+                                           P["negativos_dificiles"]) for n in fotos}
 
         if P["contexto"]:
-            self.etapa1 = self._entrenar_en(datos, fotos, base)                  # da el mapa de contexto
+            # Etapa 1 (da el mapa de contexto) con fotos y variantes. La etapa 2 necesita el mapa
+            # fuera de muestra de cada foto, que solo existe para las originales.
+            self.etapa1 = self._entrenar_en(datos, datos.con_variantes(fotos), base)
+            indices = {n: np.unique(np.concatenate([completa[n], dificiles[n]])) for n in fotos}
             self.etapa2 = self._entrenar_en(datos, fotos, indices, contextos=fuera)
         else:
-            self.etapa2 = self._entrenar_en(datos, fotos, indices)
+            indices = dict(base)
+            for n in fotos:
+                indices[n] = np.unique(np.concatenate([base[n], dificiles[n]]))
+            self.etapa2 = self._entrenar_en(datos, datos.con_variantes(fotos), indices)
         return self
 
     def mapa(self, x, seleccion):
@@ -526,18 +680,30 @@ AREAS_LIMPIEZA = [0, 50, 200, 500, 1000, "mayor"]      # "mayor" = solo la manch
 UMBRALES_LIMPIEZA = np.round(np.arange(0.05, 0.96, 0.05), 2)
 
 
+def _morfologia(pred):
+    """Apertura y cierre (disco de radio 2 px a 512 de ancho) y relleno de huecos."""
+    e = escala(pred.shape)
+    est = disk(max(1, round(2 * e))) if e != 1 else EST
+    pred = ndimage.binary_opening(pred, est)
+    pred = ndimage.binary_closing(pred, est)
+    return ndimage.binary_fill_holes(pred)
+
+
+def _filtrar_manchas(pred, etiquetas, tamanos, area_min):
+    """Quita las manchas pequeñas. area_min está en píxeles a 512 de ancho: se escala a la foto."""
+    if len(tamanos) == 0 or area_min == 0:
+        return pred
+    if area_min == "mayor":
+        return etiquetas == (1 + tamanos.argmax())
+    e = escala(pred.shape)
+    return np.isin(etiquetas, 1 + np.flatnonzero(tamanos >= area_min * e * e))
+
+
 def limpiar(pred, valido, area_min):
-    pred = ndimage.binary_opening(pred, EST)
-    pred = ndimage.binary_closing(pred, EST)
-    pred = ndimage.binary_fill_holes(pred)
+    pred = _morfologia(pred)
     etiquetas, k = ndimage.label(pred)
-    if k > 0 and area_min != 0:
-        tamanos = ndimage.sum(pred, etiquetas, range(1, k + 1))
-        if area_min == "mayor":
-            pred = etiquetas == (1 + tamanos.argmax())
-        else:
-            pred = np.isin(etiquetas, 1 + np.flatnonzero(tamanos >= area_min))
-    return pred & valido
+    tamanos = ndimage.sum(pred, etiquetas, range(1, k + 1)) if k > 0 else np.array([])
+    return _filtrar_manchas(pred, etiquetas, tamanos, area_min) & valido
 
 
 def segmentar(mapa, valido, umbral, limpieza=None):
@@ -661,7 +827,7 @@ def ejecutar_experimento(nombre_exp, modelo, params, datos, pliegues, descripcio
         t0 = time.time()
         cont = {}
         for n in val:
-            sel = datos.validos[n] & REJILLA if knn else datos.validos[n]
+            sel = datos.validos[n] & rejilla(datos.validos[n].shape) if knn else datos.validos[n]
             mapa = mapa_probabilidad(m, datos.X[n], sel)
             cont[n] = conteos(mapa[sel], datos.mascaras[n][sel], BORDES_PROB)
             if not knn:
@@ -693,8 +859,8 @@ def ejecutar_experimento(nombre_exp, modelo, params, datos, pliegues, descripcio
               "umbral": umbral, "semilla": SEMILLA, "descripcion": descripcion,
               "muestreo": {"max_iguana_por_foto": MAX_IGUANA_POR_FOTO, "fondo_por_foto": FONDO_POR_FOTO,
                            "muestra_knn": MUESTRA_KNN if knn else None},
-              "evaluacion": "rejilla 1 de cada 2 filas y columnas" if knn else "todos los píxeles válidos",
-              "resolucion": [ANCHO, ALTO], "entradas": NOMBRES,
+              "evaluacion": "rejilla de unos 256x192 puntos por foto" if knn else "todos los píxeles válidos",
+              "resolucion": RESOLUCION, "aumentos": AUMENTOS, "filtros_escalados": ESCALAR_FILTROS, "entradas": NOMBRES,
               "pliegues": {int(datos.tabla.loc[v[0], "fold"]): v for _, v in pliegues},
               "iou_media": fila["iou_media"], "iou_desv": fila["iou_desv"],
               "dice_media": fila["dice_media"], "dice_desv": fila["dice_desv"],
@@ -802,18 +968,23 @@ def buscar_limpieza(nombre_exp, datos, pliegues, repetir=False):
     filas, detalle = [], {}
     t0 = time.time()
     for u in UMBRALES_LIMPIEZA:
+        # La morfología depende solo del umbral: se hace una vez por foto y se prueban las áreas
+        metr = {a: {} for a in AREAS_LIMPIEZA}
+        for _, val in pliegues:
+            for n in val:
+                v, m = datos.validos[n], datos.mascaras[n][datos.validos[n]]
+                pred = _morfologia(mapas[n] >= u)
+                etiquetas, k = ndimage.label(pred)
+                tamanos = ndimage.sum(pred, etiquetas, range(1, k + 1)) if k > 0 else np.array([])
+                for a in AREAS_LIMPIEZA:
+                    p = _filtrar_manchas(pred, etiquetas, tamanos, a)[v]
+                    metr[a][n] = (iou(p, m), dice(p, m))
         for a in AREAS_LIMPIEZA:
-            metr = {}
-            for _, val in pliegues:
-                for n in val:
-                    v = datos.validos[n]
-                    p = limpiar(mapas[n] >= u, v, a)[v]
-                    metr[n] = (iou(p, datos.mascaras[n][v]), dice(p, datos.mascaras[n][v]))
-            ious = [np.mean([metr[n][0] for n in val]) for _, val in pliegues]
-            dices = [np.mean([metr[n][1] for n in val]) for _, val in pliegues]
+            ious = [np.mean([metr[a][n][0] for n in val]) for _, val in pliegues]
+            dices = [np.mean([metr[a][n][1] for n in val]) for _, val in pliegues]
             filas.append({"umbral": float(u), "area_min": str(a), "iou_media": np.mean(ious),
                           "iou_desv": np.std(ious), "dice_media": np.mean(dices)})
-            detalle[(float(u), str(a))] = (ious, dices, metr)
+            detalle[(float(u), str(a))] = (ious, dices, metr[a])
     tabla = pd.DataFrame(filas).sort_values("iou_media", ascending=False)
     tabla.to_csv(carpeta / "busqueda_limpieza.csv", index=False)
     mejor = tabla.iloc[0]
@@ -829,7 +1000,7 @@ def buscar_limpieza(nombre_exp, datos, pliegues, repetir=False):
     fig, eje = plt.subplots(figsize=(7, 5))
     im = eje.imshow(piv.values, aspect="auto", cmap="viridis")
     eje.set_xticks(range(len(piv.columns)), piv.columns); eje.set_yticks(range(len(piv.index)), piv.index)
-    eje.set_xlabel("área mínima (px)"); eje.set_ylabel("umbral"); fig.colorbar(im, label="IoU medio")
+    eje.set_xlabel("área mínima (px a 512 de ancho)"); eje.set_ylabel("umbral"); fig.colorbar(im, label="IoU medio")
     eje.set_title(f"Limpieza de {nombre_exp}")
     fig.tight_layout(); fig.savefig(carpeta / "curvas.png", dpi=110); plt.close(fig)
 
