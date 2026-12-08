@@ -59,3 +59,6 @@ kaggle.json
 Thumbs.db
 desktop.ini
 ~$*
+
+# Clon anterior del repositorio dentro del proyecto (no se sube; se puede borrar)
+segmentacion-iguanas-ml/
