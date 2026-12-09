@@ -5,8 +5,9 @@ Ejecutar (con el entorno de Miniconda iguanas-ml):
     streamlit run interfaz.py
 
 Usa BIOS_resultados/modelo_final.joblib (fase B del cuaderno 03). Tres páginas:
-- Inicio: galería de ejemplos, lista del dataset o imagen propia; al elegirla se segmenta (modelo elegido, ajustes de la
-  validación cruzada).
+- Inicio: galería de ejemplos (fotos de desarrollo, nunca de prueba) o imagen propia; al elegirla se segmenta.
+  Las fotos de la galería se muestran con la predicción de la validación cruzada (mapas_val.npz: un modelo que
+  no vio su lugar); las imágenes subidas, con el modelo final.
 - Segmentar imagen: análisis detallado. Elegir modelo, umbral y limpieza; mapa de probabilidad;
   IoU y Dice contra la máscara humana; para imágenes propias, búsqueda en catalogo.csv y guardado
   en BIOS_subidas/ (zona de subidas del datalake).
@@ -32,8 +33,8 @@ st.set_page_config(page_title="IguanaSeg · Segmentación de iguanas", page_icon
 
 # En un Space de Hugging Face el disco es temporal y la demo es pública: no se guardan subidas
 EN_SPACE = bool(os.environ.get("SPACE_ID"))
-# Fotos de la galería: de lugares distintos y con la iguana visible (conjunto de desarrollo)
-GALERIA = ["073", "152", "104", "107", "169", "109"]
+# Fotos de la galería: de lugares distintos (conjunto de desarrollo; se muestran con la predicción de la VC)
+GALERIA = ["073", "152", "104", "107", "169", "029"]   # 5 aciertos y 1 acierto parcial (029)
 FOTO_PORTADA = "109"
 
 # ---------------------------------------------------------------- estilo
@@ -164,18 +165,24 @@ def probabilidad(_modelo, clave_modelo, contenido: bytes, externa=False):
     return F.mapa_probabilidad(_modelo, x, valido)
 
 
+@st.cache_resource
+def cargar_mapas_cv(experimento):
+    """Mapas de probabilidad de la validación cruzada (cuaderno 02): cada foto de desarrollo la
+    predijo un modelo entrenado sin su lugar. None si no están (por ejemplo, en Hugging Face)."""
+    ruta = F.RUTA_SELECCION / experimento / "mapas_val.npz"
+    return np.load(ruta) if ruta.exists() else None
+
+
+def mapa_cv(n):
+    mapas = cargar_mapas_cv(EXP_BASE)
+    return mapas[n].astype(np.float32) / 255 if mapas is not None and n in mapas.files else None
+
+
 @st.cache_data
 def miniatura(ruta):
     img = Image.open(ruta).convert("RGB")
     img.thumbnail((360, 270))
     return a_base64(img)
-
-
-@st.cache_data
-def miniatura_grande(ruta):
-    img = Image.open(ruta).convert("RGB")
-    img.thumbnail((900, 675))
-    return img
 
 
 @st.cache_data
@@ -210,6 +217,7 @@ config = paquete["config"]
 F.configurar(resolucion=config.get("resolucion", F.RESOLUCION),
              escalar_filtros=config.get("filtros_escalados", F.ESCALAR_FILTROS))
 NOMBRE_ELEGIDO = f"{config['modelo']} (elegido)"
+EXP_BASE = config.get("experimento", "").replace("+limpieza", "")    # el modelo sin limpieza
 modelos = {NOMBRE_ELEGIDO: (paquete["modelo"], config["umbral"])}
 for nombre, m in paquete["comparadores"].items():
     modelos[nombre] = (m, config["comparadores"][nombre]["umbral"])
@@ -244,7 +252,7 @@ def titulo_tarjeta(texto, ic):
 
 # ================================================================ INICIO
 def pagina_inicio():
-    """Elegir una imagen ya la segmenta (no hay botón aparte): galería, lista del dataset o subida."""
+    """Elegir una imagen ya la segmenta (no hay botón aparte): galería de ejemplos o subida."""
     estado = st.session_state
     estado.setdefault("elegida", galeria[0] if galeria else None)
     estado.setdefault("ronda", 0)            # cambia la clave del cargador para vaciarlo
@@ -252,10 +260,10 @@ def pagina_inicio():
 
     with izquierda, st.container(key="tarjeta_sel"):
         titulo_tarjeta("Selecciona una imagen", "imagen")
-        opciones = (["Galería de ejemplos", "Fotos del dataset"] if galeria else []) + ["Subir mi imagen"]
+        opciones = (["Galería de ejemplos"] if galeria else []) + ["Subir mi imagen"]
         modo = st.segmented_control("Origen", opciones, default=opciones[0], key="modo",
                                     label_visibility="collapsed", width="stretch") or opciones[0]
-        contenido, nombre, externa = None, "", False
+        contenido, nombre, externa, foto = None, "", False, None
         if modo == "Galería de ejemplos":
             for fila in range(0, len(galeria), 3):
                 cols = st.columns(3)
@@ -270,17 +278,9 @@ def pagina_inicio():
                             estado.elegida = n
                             st.rerun()
             if estado.elegida in galeria:
-                contenido, nombre = leer_bytes(tabla.loc[estado.elegida, "foto"]), f"foto {estado.elegida}"
-            st.caption("Haz clic en una foto para segmentarla. Son fotos de desarrollo: el modelo las vio al entrenar.")
-        elif modo == "Fotos del dataset":
-            todas = list(tabla[tabla["conjunto"].isin(["desarrollo"] + (["prueba"] if prueba_hecha else []))].index)
-            n = st.selectbox("Foto del dataset", todas, index=None, placeholder="Elige una foto...",
-                             format_func=lambda k: f"Foto {k} · {tabla.loc[k, 'escena']} · {tabla.loc[k, 'conjunto']}")
-            if n is not None:
-                contenido, nombre = leer_bytes(tabla.loc[n, "foto"]), f"foto {n}"
-                st.image(miniatura_grande(tabla.loc[n, "foto"]), width="stretch")
-                if tabla.loc[n, "conjunto"] == "desarrollo":
-                    st.caption("Foto de desarrollo: el modelo final la vio al entrenar, el resultado es optimista.")
+                foto = estado.elegida
+            st.caption("Haz clic en una foto para segmentarla. Son fotos de desarrollo (no de prueba) donde el modelo acierta; "
+                       "la predicción es la de la validación cruzada. En las 129 fotos de desarrollo el IoU medio es 0.108.")
         else:
             archivo = st.file_uploader("Imagen (jpg o png)", type=["jpg", "jpeg", "png"],
                                        label_visibility="collapsed", key=f"subida{estado.ronda}")
@@ -291,6 +291,9 @@ def pagina_inicio():
                        "lejos (cerca del 1 % de la foto). En fotos de otro tipo, por ejemplo con la iguana de cerca, "
                        "casi nunca la encuentra.")
 
+        if foto is not None:
+            contenido, nombre = leer_bytes(tabla.loc[foto, "foto"]), f"foto {foto}"
+
     with derecha, st.container(key="tarjeta_res"):
         titulo_tarjeta("Resultado de la segmentación", "barras")
         if contenido is None:
@@ -298,9 +301,18 @@ def pagina_inicio():
                         unsafe_allow_html=True)
             return
         modelo, umbral = modelos[NOMBRE_ELEGIDO]
+        mapa = mapa_cv(foto) if foto is not None and tabla.loc[foto, "conjunto"] == "desarrollo" else None
         with st.spinner("Calculando las 45 entradas de cada píxel y segmentando..."):
             rgb, valido, _ = procesar(contenido, externa)
-            mapa = probabilidad(modelo, NOMBRE_ELEGIDO, contenido, externa)
+            if mapa is None:
+                mapa = probabilidad(modelo, NOMBRE_ELEGIDO, contenido, externa)
+                origen = ("Modelo final. Esta foto es de prueba: el modelo no la vio al entrenar."
+                          if foto is not None and tabla.loc[foto, "conjunto"] == "prueba" else
+                          "Modelo final. Ojo: esta foto es de desarrollo y el modelo la vio al entrenar."
+                          if foto is not None else "Modelo final.")
+            else:
+                origen = ("Predicción de la validación cruzada: la hizo un modelo entrenado sin las fotos "
+                          f"de este lugar ({tabla.loc[foto, 'escena']}), igual que en el cuaderno 02.")
         pred = F.segmentar(mapa, valido, umbral, config.get("limpieza"))
         c1, c2 = st.columns(2)
         c1.image(rgb, width="stretch")
@@ -319,6 +331,13 @@ def pagina_inicio():
                         f'<br>El modelo solo marcó una mancha muy pequeña ({pct:.2f} % de la imagen).'
                         + (' Es habitual en fotos distintas a las del dataset.' if externa else '')
                         + '</div></div>', unsafe_allow_html=True)
+        if foto is not None:          # hay máscara humana: se compara
+            verdad = F.leer_mascara(tabla.loc[foto, "mascara"], tamano=(valido.shape[1], valido.shape[0]))
+            st.markdown(f'<div class="etiqueta" style="text-align:left;margin:.8rem 0 .2rem"><span>IoU '
+                        f'{F.iou(pred[valido], verdad[valido]):.3f}</span> <span>Dice '
+                        f'{F.dice(pred[valido], verdad[valido]):.3f}</span> <span>contra la máscara humana</span></div>',
+                        unsafe_allow_html=True)
+        st.caption(origen)
         e2.download_button("⤓  Descargar resultado", mascara_png(pred), file_name="mascara_iguana.png",
                            mime="image/png", width="stretch")
         if e2.button("↻  Procesar otra imagen", type="secondary", width="stretch"):

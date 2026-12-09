@@ -62,3 +62,7 @@ desktop.ini
 
 # Clon anterior del repositorio dentro del proyecto (no se sube; se puede borrar)
 segmentacion-iguanas-ml/
+
+# Fotos de prueba descargadas de iNaturalist (cada una tiene su propia licencia)
+imagenes_nuevas/
+entregables_proyecto/
