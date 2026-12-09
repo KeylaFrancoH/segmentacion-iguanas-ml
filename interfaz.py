@@ -5,9 +5,12 @@ Ejecutar (con el entorno de Miniconda iguanas-ml):
     streamlit run interfaz.py
 
 Usa BIOS_resultados/modelo_final.joblib (fase B del cuaderno 03). Tres páginas:
-- Inicio: galería de ejemplos (fotos de desarrollo, nunca de prueba) o imagen propia; al elegirla se segmenta.
+- Inicio: galería de ejemplos (fotos de desarrollo), fotos de prueba (solo tras la fase C) o imagen propia;
+  al elegirla se segmenta.
   Las fotos de la galería se muestran con la predicción de la validación cruzada (mapas_val.npz: un modelo que
   no vio su lugar); las imágenes subidas, con el modelo final.
+  Además de la máscara (la mancha más grande) se dibujan las 3 zonas candidatas más grandes, numeradas;
+  en las fotos del dataset se muestra al lado la máscara humana en rojo para comparar.
 - Segmentar imagen: análisis detallado. Elegir modelo, umbral y limpieza; mapa de probabilidad;
   IoU y Dice contra la máscara humana; para imágenes propias, búsqueda en catalogo.csv y guardado
   en BIOS_subidas/ (zona de subidas del datalake).
@@ -24,7 +27,8 @@ import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from scipy import ndimage
 
 import funciones as F
 
@@ -206,6 +210,56 @@ def mascara_png(pred):
     return buffer.getvalue()
 
 
+def zonas_candidatas(mapa, valido, limpieza, k=3, area_min=0.001):
+    """Las k manchas más grandes tras la misma limpieza del modelo (sin quedarse solo con la mayor).
+    Devuelve una lista de máscaras ordenadas de mayor a menor; se descartan las de menos del 0.1 % de la foto.
+    La zona 1 es exactamente la máscara que da el modelo; las zonas 2 y 3 son las que la limpieza descarta."""
+    pred = F._morfologia(mapa >= limpieza["umbral"])
+    etiquetas, n = ndimage.label(pred)
+    if n == 0:
+        return []
+    tamanos = ndimage.sum(pred, etiquetas, range(1, n + 1))     # igual que F.limpiar: la zona 1 es su máscara
+    orden = np.argsort(-tamanos)[:k]
+    return [(etiquetas == i + 1) & valido for i in orden if tamanos[i] >= area_min * valido.sum()]
+
+
+COLORES_ZONA = [(255, 214, 0), (0, 200, 255), (255, 90, 160)]     # amarillo, celeste, rosa
+
+
+def dibujar_zonas(rgb, zonas):
+    """Foto con cada zona sombreada, su contorno y un número en un recuadro."""
+    base = Image.fromarray(rgb).convert("RGBA")
+    capa = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    dibujo = ImageDraw.Draw(capa)
+    alto, ancho = rgb.shape[:2]
+    grosor = max(2, ancho // 200)
+    fuente = ImageFont.load_default(size=max(14, ancho // 22))
+    for z, (zona, color) in enumerate(zip(zonas, COLORES_ZONA), start=1):
+        sombra = np.zeros((alto, ancho, 4), np.uint8)
+        sombra[zona] = (*color, 70)
+        borde = zona & ~ndimage.binary_erosion(zona, iterations=grosor)
+        sombra[borde] = (*color, 255)
+        capa = Image.alpha_composite(capa, Image.fromarray(sombra))
+        dibujo = ImageDraw.Draw(capa)
+        filas, cols = np.nonzero(zona)
+        x0, y0 = int(cols.min()), int(filas.min())
+        caja = dibujo.textbbox((0, 0), str(z), font=fuente)
+        lado = max(caja[2], caja[3]) + 10
+        x, y = min(x0, ancho - lado), max(0, y0 - lado - 2) if y0 > lado else min(y0, alto - lado)
+        dibujo.rectangle([x, y, x + lado, y + lado], fill=(*color, 255))
+        dibujo.text((x + lado / 2, y + lado / 2), str(z), fill=(0, 0, 0, 255), font=fuente, anchor="mm")
+    return np.asarray(Image.alpha_composite(base, capa).convert("RGB"))
+
+
+def dibujar_contorno(rgb, mascara, color=(230, 30, 30)):
+    """Foto con la máscara humana sombreada y su contorno en rojo (color que no usan las zonas)."""
+    salida = rgb.astype(np.float32).copy()
+    salida[mascara] = 0.65 * salida[mascara] + 0.35 * np.array(color)
+    grosor = max(2, rgb.shape[1] // 200)
+    salida[mascara & ~ndimage.binary_erosion(mascara, iterations=grosor)] = color
+    return salida.astype(np.uint8)
+
+
 if not F.MODELO_FINAL.exists():
     st.error("No existe BIOS_resultados/modelo_final.joblib. Ejecuta la fase B del cuaderno "
              "03_prueba_final.ipynb para entrenar el modelo final.")
@@ -224,6 +278,7 @@ for nombre, m in paquete["comparadores"].items():
 prueba_hecha = F.REGISTRO_PRUEBA.exists()
 tabla = cargar_tabla()           # None si no está el dataset (por ejemplo, en Hugging Face)
 galeria = [n for n in GALERIA if tabla is not None and n in tabla.index]
+fotos_prueba = sorted(tabla.index[tabla['conjunto'] == 'prueba']) if tabla is not None else []
 
 # ---------------------------------------------------------------- barra superior
 PAGINAS = {"inicio": ("Inicio", "inicio"), "segmentar": ("Segmentar imagen", "imagen"),
@@ -251,6 +306,22 @@ def titulo_tarjeta(texto, ic):
 
 
 # ================================================================ INICIO
+def cuadricula(fotos, por_fila, estado):
+    """Miniaturas clicables: al hacer clic se elige la foto (y se segmenta)."""
+    for fila in range(0, len(fotos), por_fila):
+        cols = st.columns(por_fila)
+        for col, n in zip(cols, fotos[fila:fila + por_fila]):
+            elegida = n == estado.elegida
+            with col, st.container(key=f"mini_{n}"):
+                st.markdown(f'<div class="marco"><img class="miniatura {"elegida" if elegida else ""}" '
+                            f'src="data:image/jpeg;base64,{miniatura(tabla.loc[n, "foto"])}" title="Foto {n}">'
+                            + ('<div class="check">✓</div>' if elegida else "") + "</div>",
+                            unsafe_allow_html=True)
+                if st.button(f"Foto {n}", key=f"g{n}", type="tertiary"):
+                    estado.elegida = n
+                    st.rerun()
+
+
 def pagina_inicio():
     """Elegir una imagen ya la segmenta (no hay botón aparte): galería de ejemplos o subida."""
     estado = st.session_state
@@ -260,27 +331,29 @@ def pagina_inicio():
 
     with izquierda, st.container(key="tarjeta_sel"):
         titulo_tarjeta("Selecciona una imagen", "imagen")
-        opciones = (["Galería de ejemplos"] if galeria else []) + ["Subir mi imagen"]
+        opciones = ((["Galería de ejemplos"] if galeria else []) + (["Fotos de prueba"] if tabla is not None else [])
+                    + ["Subir mi imagen"])
         modo = st.segmented_control("Origen", opciones, default=opciones[0], key="modo",
                                     label_visibility="collapsed", width="stretch") or opciones[0]
         contenido, nombre, externa, foto = None, "", False, None
         if modo == "Galería de ejemplos":
-            for fila in range(0, len(galeria), 3):
-                cols = st.columns(3)
-                for col, n in zip(cols, galeria[fila:fila + 3]):
-                    elegida = n == estado.elegida
-                    with col, st.container(key=f"mini_{n}"):
-                        st.markdown(f'<div class="marco"><img class="miniatura {"elegida" if elegida else ""}" '
-                                    f'src="data:image/jpeg;base64,{miniatura(tabla.loc[n, "foto"])}" title="Foto {n}">'
-                                    + ('<div class="check">✓</div>' if elegida else "") + "</div>",
-                                    unsafe_allow_html=True)
-                        if st.button(f"Foto {n}", key=f"g{n}", type="tertiary"):
-                            estado.elegida = n
-                            st.rerun()
+            cuadricula(galeria, 3, estado)
             if estado.elegida in galeria:
                 foto = estado.elegida
-            st.caption("Haz clic en una foto para segmentarla. Son fotos de desarrollo (no de prueba) donde el modelo acierta; "
-                       "la predicción es la de la validación cruzada. En las 129 fotos de desarrollo el IoU medio es 0.108.")
+            st.caption("Haz clic en una foto para segmentarla. Son fotos de desarrollo donde el modelo acierta. "
+                       "La predicción no es del modelo final: la hizo, en la validación cruzada, un modelo que nunca "
+                       "vio fotos de ese lugar. En las 129 fotos de desarrollo el IoU medio es 0.108.")
+        elif modo == "Fotos de prueba":
+            if not prueba_hecha:
+                st.markdown('<div class="vacio">Las 19 fotos de prueba (lugares L11, L12, L15 y L16) se mantienen '
+                            'ocultas hasta la prueba final. Se habilitan aquí cuando se ejecuta la fase C del '
+                            'cuaderno 03_prueba_final.ipynb.</div>', unsafe_allow_html=True)
+            else:
+                cuadricula(fotos_prueba, 4, estado)
+                if estado.elegida in fotos_prueba:
+                    foto = estado.elegida
+                st.caption("Fotos que ningún modelo vio al entrenar ni al elegir la configuración: se usan solo "
+                           "en la prueba final. Se segmentan con el modelo final. Están todas, no solo los aciertos.")
         else:
             archivo = st.file_uploader("Imagen (jpg o png)", type=["jpg", "jpeg", "png"],
                                        label_visibility="collapsed", key=f"subida{estado.ronda}")
@@ -314,11 +387,24 @@ def pagina_inicio():
                 origen = ("Predicción de la validación cruzada: la hizo un modelo entrenado sin las fotos "
                           f"de este lugar ({tabla.loc[foto, 'escena']}), igual que en el cuaderno 02.")
         pred = F.segmentar(mapa, valido, umbral, config.get("limpieza"))
-        c1, c2 = st.columns(2)
-        c1.image(rgb, width="stretch")
-        c1.markdown('<div class="etiqueta"><span>Imagen original</span></div>', unsafe_allow_html=True)
-        c2.image((pred * 255).astype(np.uint8), width="stretch")
-        c2.markdown('<div class="etiqueta"><span>Máscara de segmentación</span></div>', unsafe_allow_html=True)
+        zonas = zonas_candidatas(mapa, valido, config["limpieza"])
+        verdad = (F.leer_mascara(tabla.loc[foto, "mascara"], tamano=(valido.shape[1], valido.shape[0]))
+                  if foto is not None else None)          # máscara humana (solo fotos del dataset)
+        columnas = st.columns(3 if verdad is not None else 2)
+        columnas[0].image(dibujar_zonas(rgb, zonas), width="stretch")
+        columnas[0].markdown('<div class="etiqueta"><span>Zonas candidatas</span></div>', unsafe_allow_html=True)
+        columnas[1].image((pred * 255).astype(np.uint8), width="stretch")
+        columnas[1].markdown('<div class="etiqueta"><span>Máscara del modelo</span></div>',
+                             unsafe_allow_html=True)
+        if verdad is not None:
+            columnas[2].image(dibujar_contorno(rgb, verdad), width="stretch")
+            columnas[2].markdown('<div class="etiqueta"><span>Máscara humana</span></div>',
+                                 unsafe_allow_html=True)
+        if len(zonas) > 1:
+            st.caption(f"Zonas numeradas de la más grande a la más pequeña. La máscara del modelo es la zona 1"
+                       f"{' y la humana (en rojo) es la respuesta correcta' if verdad is not None else ''}; si la iguana no "
+                       f"está ahí, revisa las otras (en validación cruzada la iguana cayó en la zona 1 en el 29 % de "
+                       f"las fotos y en alguna de las 3 zonas en el 36 %).")
         st.write("")
         pct = 100 * pred[valido].mean()
         e1, e2 = st.columns([1.6, 1], vertical_alignment="center")
@@ -331,11 +417,15 @@ def pagina_inicio():
                         f'<br>El modelo solo marcó una mancha muy pequeña ({pct:.2f} % de la imagen).'
                         + (' Es habitual en fotos distintas a las del dataset.' if externa else '')
                         + '</div></div>', unsafe_allow_html=True)
-        if foto is not None:          # hay máscara humana: se compara
-            verdad = F.leer_mascara(tabla.loc[foto, "mascara"], tamano=(valido.shape[1], valido.shape[0]))
+        if verdad is not None:        # hay máscara humana: se compara
+            solapes = [F.iou(z[valido], verdad[valido]) for z in zonas]
+            aciertan = [str(z) for z, v in enumerate(solapes, start=1) if v >= 0.1]    # zonas que cubren la iguana
+            mejor = (f"la zona {aciertan[0]}" if len(aciertan) == 1 else
+                     "las zonas " + ", ".join(aciertan[:-1]) + " y " + aciertan[-1]) if aciertan else None
             st.markdown(f'<div class="etiqueta" style="text-align:left;margin:.8rem 0 .2rem"><span>IoU '
                         f'{F.iou(pred[valido], verdad[valido]):.3f}</span> <span>Dice '
-                        f'{F.dice(pred[valido], verdad[valido]):.3f}</span> <span>contra la máscara humana</span></div>',
+                        f'{F.dice(pred[valido], verdad[valido]):.3f}</span> <span>contra la máscara humana</span>'
+                        + (f' <span>la iguana está en {mejor}</span>' if mejor else '') + '</div>',
                         unsafe_allow_html=True)
         st.caption(origen)
         e2.download_button("⤓  Descargar resultado", mascara_png(pred), file_name="mascara_iguana.png",
