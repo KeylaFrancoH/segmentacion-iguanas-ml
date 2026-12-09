@@ -342,7 +342,8 @@ def pagina_inicio():
                 foto = estado.elegida
             st.caption("Haz clic en una foto para segmentarla. Son fotos de desarrollo donde el modelo acierta. "
                        "La predicción no es del modelo final: la hizo, en la validación cruzada, un modelo que nunca "
-                       "vio fotos de ese lugar. En las 129 fotos de desarrollo el IoU medio es 0.108.")
+                       f"vio fotos de ese lugar. En las 129 fotos de desarrollo el IoU medio es "
+                       f"{config['cv']['iou_media']:.3f}.")
         elif modo == "Fotos de prueba":
             if not prueba_hecha:
                 st.markdown('<div class="vacio">Las 19 fotos de prueba (lugares L11, L12, L15 y L16) se mantienen '
@@ -403,8 +404,8 @@ def pagina_inicio():
         if len(zonas) > 1:
             st.caption(f"Zonas numeradas de la más grande a la más pequeña. La máscara del modelo es la zona 1"
                        f"{' y la humana (en rojo) es la respuesta correcta' if verdad is not None else ''}; si la iguana no "
-                       f"está ahí, revisa las otras (en validación cruzada la iguana cayó en la zona 1 en el 29 % de "
-                       f"las fotos y en alguna de las 3 zonas en el 36 %).")
+                       f"está ahí, revisa las otras (en validación cruzada la iguana cayó en la zona 1 en el 33 % de "
+                       f"las fotos y en alguna de las 3 zonas en el 44 %).")
         st.write("")
         pct = 100 * pred[valido].mean()
         e1, e2 = st.columns([1.6, 1], vertical_alignment="center")
@@ -558,12 +559,25 @@ def pagina_info():
                          unsafe_allow_html=True)
         st.write("")
         p = config["params"]
+        lim = config["limpieza"]
+        quedan = ("se conserva la mancha más grande" if lim["area_min"] == "mayor"
+                  else f"se quitan las manchas de menos de {lim['area_min']} px")
+        if config["modelo"] == "GB + superpíxeles":
+            g = p["gb"]
+            paso3 = (f"3. Dos **Gradient Boosting** dan la probabilidad de iguana: uno **por píxel** ({g.get('n_estimators')} "
+                     f"árboles) y otro **por superpíxel**. Los superpíxeles son unos {round(p['n_segmentos'] * 0.68)} grupos "
+                     "de píxeles vecinos de color parecido (SLIC, un k-means sobre color y posición); cada grupo se describe "
+                     "con el promedio, la variación y el contraste con sus vecinos de las 45 entradas. El mapa final es "
+                     "el promedio de los dos.")
+        else:
+            paso3 = (f"3. Un **{config['modelo']}** ({p.get('n_estimators')} árboles, tasa de aprendizaje "
+                     f"{p.get('learning_rate')}) da la probabilidad de iguana de cada píxel.")
         st.markdown(f"""
 **Cómo funciona.** El modelo clasifica cada píxel como *iguana* o *fondo*:
 1. La foto se lleva a {config['resolucion'][0]}×{config['resolucion'][1]} px y se marcan como no válidas las franjas negras del borde.
 2. Para cada píxel se calculan **45 entradas** de color (RGB, HSV, Lab) y textura (variación local, bordes, LBP, filtros de Gabor y promedios a varias escalas).
-3. Un **{config['modelo']}** ({p.get('n_estimators')} árboles, tasa de aprendizaje {p.get('learning_rate')}) da la probabilidad de iguana de cada píxel.
-4. **Limpieza:** se corta en {config['limpieza']['umbral']:.2f}, se suaviza la máscara y se conserva la mancha más grande.
+{paso3}
+4. **Limpieza:** se corta en {lim['umbral']:.2f}, se suaviza la máscara y {quedan}.
 
 **Cómo se evaluó.** Validación cruzada de 5 pliegues agrupada por lugar (cada lugar completo en un solo pliegue), con las 129 fotos de desarrollo del dataset BIOS. Las 19 fotos de prueba se usan una sola vez al final.
 
@@ -573,7 +587,9 @@ def pagina_info():
 - El resultado depende mucho del lugar: hay escenas de follaje donde la iguana es casi indistinguible por color y textura.
 """)
         figuras = [(F.RUTA_RESULTADOS / "comparacion_modelos.png", "Comparación de los modelos base (validación cruzada, "
-                    f"sin limpieza; el elegido suma ajuste de hiperparámetros y limpieza: IoU {cv['iou_media']:.3f})"),
+                    f"sin limpieza; el elegido suma ajuste de hiperparámetros"
+                    f"{', superpíxeles' if config['modelo'] == 'GB + superpíxeles' else ''} y limpieza: "
+                    f"IoU {cv['iou_media']:.3f})"),
                    (F.RUTA_RESULTADOS / "analisis_errores" / "iou_por_grupo.png", "Dónde acierta y dónde falla")]
         for ruta, texto in figuras:
             if ruta.exists():

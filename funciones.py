@@ -26,6 +26,8 @@ from skimage.color import rgb2hsv, rgb2lab
 from skimage.feature import local_binary_pattern
 from skimage.filters import gabor_kernel
 from skimage.morphology import disk
+from skimage.segmentation import relabel_sequential, slic
+from scipy import sparse
 
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -451,6 +453,11 @@ PARAMS_BASE = {
     "GB mejorado": {"gb": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
                     "fondo_por_foto": 15000, "negativos_dificiles": 5000,
                     "relativas": True, "contexto": True},
+    # Mezcla de Gradient Boosting por píxel y Gradient Boosting por superpíxel (ver SegmentadorSuperpixeles)
+    "GB + superpíxeles": {"gb": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
+                          "sp": {"n_estimators": 300, "learning_rate": 0.05, "max_depth": 6, "subsample": 0.8,
+                                 "colsample_bytree": 0.6, "min_child_weight": 2, "reg_lambda": 5.0},
+                          "n_segmentos": 800, "compacidad": 10, "frac_iguana": 0.5, "peso_superpixeles": 0.5},
 }
 
 
@@ -497,6 +504,9 @@ def entrenar(nombre, params, datos, lista_fotos, semilla):
     if nombre == "GB mejorado":
         p = dict(PARAMS_BASE[nombre] if params is None else params)
         return SegmentadorMejorado(p).fit(datos, list(lista_fotos), semilla)
+    if nombre == "GB + superpíxeles":
+        p = dict(PARAMS_BASE[nombre] if params is None else params)
+        return SegmentadorSuperpixeles(p).fit(datos, list(lista_fotos), semilla)
     modelo = crear_modelo(nombre, params)
     Xe, ye = muestra_entrenamiento(datos, lista_fotos, semilla)
     if nombre == "k-NN":
@@ -512,6 +522,9 @@ def para_cpu(modelo):
         for etapa in (modelo.etapa1, modelo.etapa2):
             if etapa is not None:
                 para_cpu(etapa)
+    elif isinstance(modelo, SegmentadorSuperpixeles):
+        para_cpu(modelo.pixeles)
+        para_cpu(modelo.sp)
     elif hasattr(modelo, "get_booster"):
         modelo.set_params(device="cpu")
     return modelo
@@ -670,6 +683,96 @@ class SegmentadorMejorado:
     def mapa(self, x, seleccion):
         contexto = self._mapa_etapa(self.etapa1, x, seleccion) if self.etapa1 is not None else None
         return self._mapa_etapa(self.etapa2, x, seleccion, contexto)
+
+
+# ---------------------------------------------------------------------------
+# Superpíxeles (fase A5 del cuaderno 02)
+# ---------------------------------------------------------------------------
+def superpixeles(x, seleccion, n_segmentos=800, compacidad=10):
+    """Divide la foto en superpíxeles con SLIC: k-means sobre color (Lab) y posición, sin entrenamiento.
+    Usa las entradas R, G, B (0-1) de x. Devuelve etiquetas 1..k (0 = píxel no válido)."""
+    rgb = np.clip(np.asarray(x[..., :3], dtype=np.float32), 0, 1)
+    seg = slic(rgb, n_segments=n_segmentos, compactness=compacidad, start_label=1, channel_axis=-1)
+    seg[~seleccion] = 0           # (el argumento mask= de slic falla en scikit-image 0.26)
+    return relabel_sequential(seg)[0]
+
+
+def caracteristicas_superpixeles(x, seg):
+    """Una fila por superpíxel: media y desviación de las 45 entradas, su diferencia con la media de los
+    superpíxeles vecinos (contraste con el entorno), log del área y número de vecinos (137 columnas)."""
+    k = int(seg.max())
+    d = len(NOMBRES)
+    if k == 0:
+        return np.zeros((0, 3 * d + 2), np.float32), np.zeros(0)
+    et = seg.ravel()
+    dentro = et > 0
+    et_d = et[dentro] - 1
+    X = np.asarray(x, dtype=np.float32).reshape(-1, d)[dentro]
+    area = np.bincount(et_d, minlength=k).astype(np.float64)
+    a = np.maximum(area, 1)[:, None]
+    media = np.stack([np.bincount(et_d, X[:, c], minlength=k) for c in range(d)], 1) / a
+    media2 = np.stack([np.bincount(et_d, X[:, c] ** 2, minlength=k) for c in range(d)], 1) / a
+    desv = np.sqrt(np.maximum(media2 - media ** 2, 0))
+    # Vecinos: superpíxeles distintos que se tocan en horizontal o vertical
+    pares = np.concatenate([np.stack([seg[:, :-1].ravel(), seg[:, 1:].ravel()], 1),
+                            np.stack([seg[:-1, :].ravel(), seg[1:, :].ravel()], 1)])
+    pares = pares[(pares[:, 0] != pares[:, 1]) & (pares[:, 0] > 0) & (pares[:, 1] > 0)] - 1
+    A = sparse.coo_matrix((np.ones(len(pares)), (pares[:, 0], pares[:, 1])), shape=(k, k)).tocsr()
+    A = ((A + A.T) > 0).astype(np.float64)
+    n_vecinos = np.asarray(A.sum(1)).ravel()
+    media_vecinos = (A @ media) / np.maximum(n_vecinos, 1)[:, None]
+    caract = np.hstack([media, desv, media - media_vecinos, np.log1p(area)[:, None], n_vecinos[:, None]])
+    return caract.astype(np.float32), area
+
+
+class SegmentadorSuperpixeles:
+    """Promedio de dos Gradient Boosting: uno por píxel (el de siempre, con las 45 entradas) y otro por
+    superpíxel (SLIC), que decide para cada grupo de píxeles de color parecido con las características
+    del grupo y de sus vecinos. El de superpíxeles aporta contexto y bordes que siguen el color; el de
+    píxeles, el detalle fino. Todo es aprendizaje clásico: k-means (SLIC) + Gradient Boosting."""
+
+    def __init__(self, params):
+        self.params = params
+        self.pixeles = None
+        self.sp = None
+
+    def _superpixeles(self, x, seleccion):
+        return superpixeles(x, seleccion, self.params["n_segmentos"], self.params["compacidad"])
+
+    def fit(self, datos, fotos, semilla):
+        from xgboost import XGBClassifier
+        p = self.params
+        Xe, ye = muestra_entrenamiento(datos, fotos, semilla)
+        self.pixeles = crear_modelo("Gradient Boosting", p["gb"]).fit(Xe, ye)
+        Xs, ys = [], []
+        for n in datos.con_variantes(fotos):
+            x, v = np.asarray(datos.X[n]), datos.validos[n]
+            seg = self._superpixeles(x, v)
+            caract, area = caracteristicas_superpixeles(x, seg)
+            et = seg.ravel()
+            dentro = et > 0
+            iguana = np.bincount(et[dentro] - 1, datos.mascaras[n].ravel()[dentro], minlength=len(area))
+            Xs.append(caract)
+            ys.append(iguana / np.maximum(area, 1) >= p["frac_iguana"])     # superpíxel mayormente iguana
+        X, y = np.vstack(Xs), np.concatenate(ys).astype(int)
+        positivos = max(int(y.sum()), 1)
+        self.sp = XGBClassifier(tree_method="hist", device=DISPOSITIVO, random_state=semilla,
+                                scale_pos_weight=(len(y) - positivos) / positivos, **p["sp"])
+        self.sp.fit(X, y)
+        return self
+
+    def mapa_superpixeles(self, x, seleccion):
+        """Probabilidad del modelo de superpíxeles, pintada en los píxeles de cada superpíxel."""
+        seg = self._superpixeles(x, seleccion)
+        caract, _ = caracteristicas_superpixeles(x, seg)
+        prob = self.sp.predict_proba(caract)[:, 1] if len(caract) else np.zeros(0)
+        return np.concatenate([[0.0], prob]).astype(np.float32)[seg]
+
+    def mapa(self, x, seleccion):
+        x = np.asarray(x)
+        w = self.params["peso_superpixeles"]
+        mapa = (1 - w) * mapa_probabilidad(self.pixeles, x, seleccion) + w * self.mapa_superpixeles(x, seleccion)
+        return np.where(seleccion, mapa, 0).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
