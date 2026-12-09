@@ -204,10 +204,24 @@ def leer_bytes(ruta):
         return f.read()
 
 
-def mascara_png(pred):
+def mascara_png(pred, tamano=None):
+    """Máscara en PNG (blanco = posible iguana), al tamaño original de la foto si se da (ancho, alto)."""
+    if tamano is not None:
+        pred = F.a_tamano_original(pred, tamano)
     buffer = io.BytesIO()
     Image.fromarray((pred * 255).astype(np.uint8)).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def puntajes_png(mapa, tamano):
+    """Mapa de puntajes en PNG de 8 bits (0 = fondo seguro, 255 = puntaje 1), al tamaño original."""
+    buffer = io.BytesIO()
+    Image.fromarray((np.clip(F.a_tamano_original(mapa, tamano), 0, 1) * 255).round().astype(np.uint8)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def tamano_original(contenido: bytes, externa=False):
+    return (abrir_subida(contenido) if externa else Image.open(io.BytesIO(contenido))).size
 
 
 def zonas_candidatas(mapa, valido, limpieza, k=3, area_min=0.001):
@@ -404,7 +418,7 @@ def pagina_inicio():
             st.caption(f"Zonas numeradas de la más grande a la más pequeña. La máscara del modelo es la zona 1"
                        f"{' y la humana (en rojo) es la respuesta correcta' if verdad is not None else ''}; si la iguana no "
                        f"está ahí, revisa las otras (en validación cruzada la iguana cayó en la zona 1 en el 29 % de "
-                       f"las fotos y en alguna de las 3 zonas en el 36 %).")
+                       f"las fotos y en alguna de las 3 zonas en el 38 %).")
         st.write("")
         pct = 100 * pred[valido].mean()
         e1, e2 = st.columns([1.6, 1], vertical_alignment="center")
@@ -428,8 +442,12 @@ def pagina_inicio():
                         + (f' <span>la iguana está en {mejor}</span>' if mejor else '') + '</div>',
                         unsafe_allow_html=True)
         st.caption(origen)
-        e2.download_button("⤓  Descargar resultado", mascara_png(pred), file_name="mascara_iguana.png",
-                           mime="image/png", width="stretch")
+        tamano = tamano_original(contenido, externa)
+        e2.download_button("⤓  Descargar máscara", mascara_png(pred, tamano), file_name="mascara_iguana.png",
+                           mime="image/png", width="stretch", help=f"PNG de {tamano[0]}×{tamano[1]}, el tamaño de la foto")
+        e2.download_button("⤓  Descargar puntajes", puntajes_png(mapa, tamano), file_name="puntajes_iguana.png",
+                           mime="image/png", width="stretch", type="secondary",
+                           help="Mapa de puntajes del modelo (más claro = más parecido a iguana); no es una probabilidad calibrada")
         if e2.button("↻  Procesar otra imagen", type="secondary", width="stretch"):
             estado.elegida = None
             estado.ronda += 1
@@ -503,8 +521,11 @@ def pagina_segmentar():
             c4.metric("Dice", f"{F.dice(pred[valido], verdad[valido]):.3f}")
         if (~valido).any():
             st.caption(f"Se excluyeron {int((~valido).sum()):,} píxeles de bordes negros (máscara de validez).")
-        st.download_button(f"⤓  Descargar máscara (PNG {pred.shape[1]}×{pred.shape[0]})", mascara_png(pred),
+        tamano = tamano_original(contenido, externa)
+        st.download_button(f"⤓  Descargar máscara (PNG {tamano[0]}×{tamano[1]})", mascara_png(pred, tamano),
                            file_name="mascara_iguana.png", mime="image/png")
+        st.download_button(f"⤓  Descargar puntajes (PNG {tamano[0]}×{tamano[1]})", puntajes_png(mapa, tamano),
+                           file_name="puntajes_iguana.png", mime="image/png")
 
         if origen == "Subir imagen":
             st.markdown("#### Datalake")

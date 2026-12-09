@@ -402,6 +402,18 @@ def dice(pred, verdad):
     return float(2 * np.logical_and(pred, verdad).sum() / total) if total > 0 else 1.0
 
 
+def sensibilidad(pred, verdad):
+    """Parte de la iguana que se marca: VP / (VP + FN)."""
+    total = verdad.sum()
+    return float(np.logical_and(pred, verdad).sum() / total) if total > 0 else 0.0
+
+
+def precision(pred, verdad):
+    """Parte de lo marcado que es iguana: VP / (VP + FP). Si no se marca nada, 0."""
+    total = pred.sum()
+    return float(np.logical_and(pred, verdad).sum() / total) if total > 0 else 0.0
+
+
 def conteos(puntaje, verdad, bordes):
     """Cuántos píxeles de iguana y de fondo caen en cada cajita de puntaje."""
     return np.histogram(puntaje[verdad], bordes)[0], np.histogram(puntaje[~verdad], bordes)[0]
@@ -711,6 +723,35 @@ def segmentar(mapa, valido, umbral, limpieza=None):
     if limpieza:
         return limpiar(mapa >= limpieza["umbral"], valido, limpieza["area_min"])
     return (mapa >= umbral) & valido
+
+
+# ---------------------------------------------------------------------------
+# Inferencia sobre una foto nueva (sin máscara de referencia)
+# ---------------------------------------------------------------------------
+def a_tamano_original(arr, tamano):
+    """Lleva una máscara (bool, vecino más cercano) o un mapa de puntajes (float, bilineal)
+    de la resolución de trabajo al tamaño (ancho, alto) de la foto original."""
+    if arr.dtype == bool:
+        return np.array(Image.fromarray(arr.astype(np.uint8) * 255).resize(tamano, Image.NEAREST)) > 127
+    return np.array(Image.fromarray(arr.astype(np.float32)).resize(tamano, Image.BILINEAR))
+
+
+def inferir_reducida(img, modelo, config):
+    """Los pasos de la predicción a la resolución de trabajo (512x384): máscara de validez,
+    45 entradas, puntaje de cada píxel, umbral y limpieza. Devuelve (mascara, puntajes, valido)."""
+    rgb, valido = preparar_imagen(img.convert("RGB"))
+    puntajes = mapa_probabilidad(modelo, entradas(rgb), valido)
+    return segmentar(puntajes, valido, config["umbral"], config.get("limpieza")), puntajes, valido
+
+
+def inferir(img, modelo, config):
+    """Inferencia para una foto nueva: recibe solo la foto RGB (imagen PIL), el modelo guardado en la
+    fase B (modelo_final.joblib) y config_final.json. No usa ninguna máscara de referencia.
+    Devuelve (mascara, puntajes) del tamaño original de la foto: mascara bool (True = posible iguana)
+    y puntajes float32 en [0, 1] (0 en los bordes negros excluidos). La máscara de referencia solo se
+    usa después, para evaluar (iou, dice)."""
+    mascara, puntajes, _ = inferir_reducida(img, modelo, config)
+    return a_tamano_original(mascara, img.size), a_tamano_original(puntajes, img.size)
 
 
 # ---------------------------------------------------------------------------

@@ -66,3 +66,6 @@ segmentacion-iguanas-ml/
 # Fotos de prueba descargadas de iNaturalist (cada una tiene su propia licencia)
 imagenes_nuevas/
 entregables_proyecto/
+
+# Análisis y figuras generados para el informe final (el informe va en entregables_proyecto/)
+BIOS_resultados/informe/
