@@ -1,0 +1,6 @@
+# Colores de IguanaSeg (interfaz.py)
+[theme]
+primaryColor = "#2b6a3d"
+backgroundColor = "#f4f6f3"
+secondaryBackgroundColor = "#e8f1ea"
+textColor = "#1b2a1f"
