@@ -435,22 +435,8 @@ def iou_dice_por_umbral(pos, neg, sentido="mayor"):
 # ---------------------------------------------------------------------------
 # Modelos
 # ---------------------------------------------------------------------------
-def _hay_gpu():
-    """True si XGBoost puede entrenar en una GPU NVIDIA (CUDA)."""
-    try:
-        import xgboost as xgb
-        xgb.XGBClassifier(n_estimators=1, device="cuda").fit(np.zeros((4, 1)), [0, 1, 0, 1])
-        return True
-    except Exception:
-        return False
-
-
-# Gradient Boosting se entrena con XGBoost en la GPU (si hay una NVIDIA; sin GPU, en CPU con los
-# mismos parámetros). Los demás modelos son de scikit-learn, que no usa GPU. Random Forest se
-# probó en GPU con XGBoost y fue más lento (58 s) que scikit-learn con 16 núcleos (32 s).
-DISPOSITIVO = "cuda" if _hay_gpu() else "cpu"
-# Al predecir, XGBoost en GPU copia los datos desde la CPU; el aviso no indica un error
-warnings.filterwarnings("ignore", message=".*Falling back to prediction using DMatrix.*")
+# Todos los modelos se entrenan y predicen en CPU, como se planteó en el diseño (Tarea 3, RNF4).
+# Gradient Boosting usa XGBoost con su método por histogramas en CPU.
 
 PARAMS_BASE = {
     "Regresión logística": {"C": 1.0},
@@ -477,7 +463,7 @@ def crear_modelo(nombre, params=None):
     if nombre == "Gradient Boosting":
         from xgboost import XGBClassifier
         p.setdefault("max_depth", 0)              # árboles por número de hojas, como HistGradientBoosting
-        return XGBClassifier(tree_method="hist", grow_policy="lossguide", device=DISPOSITIVO,
+        return XGBClassifier(tree_method="hist", grow_policy="lossguide", device="cpu",
                              random_state=SEMILLA, **p)
     if nombre == "k-NN":
         return make_pipeline(StandardScaler(), KNeighborsClassifier(n_jobs=-1, **p))
@@ -515,18 +501,6 @@ def entrenar(nombre, params, datos, lista_fotos, semilla):
         idx = np.random.default_rng(semilla).choice(len(ye), min(len(ye), MUESTRA_KNN), replace=False)
         Xe, ye = Xe[idx], ye[idx]
     return modelo.fit(Xe, ye)
-
-
-def para_cpu(modelo):
-    """Deja un modelo XGBoost listo para predecir en CPU (para guardarlo y usarlo en la interfaz
-    o en Hugging Face, donde no hay GPU). Los modelos de scikit-learn no cambian."""
-    if isinstance(modelo, SegmentadorMejorado):
-        for etapa in (modelo.etapa1, modelo.etapa2):
-            if etapa is not None:
-                para_cpu(etapa)
-    elif hasattr(modelo, "get_booster"):
-        modelo.set_params(device="cpu")
-    return modelo
 
 
 def mapa_probabilidad(modelo, x, seleccion):
@@ -586,7 +560,7 @@ def _indices_dificiles(mascara, valido, p, n):
 
 
 class SegmentadorMejorado:
-    """Gradient Boosting (XGBoost, GPU si hay) con tres mejoras contra los falsos positivos.
+    """Gradient Boosting (XGBoost) con tres mejoras contra los falsos positivos.
 
     1. Muestreo: el fondo se muestrea en proporción más realista (3000 iguana : 15000 fondo por foto)
        y se agregan "negativos difíciles": los 5000 píxeles de fondo por foto que un primer modelo
@@ -723,6 +697,19 @@ def segmentar(mapa, valido, umbral, limpieza=None):
     if limpieza:
         return limpiar(mapa >= limpieza["umbral"], valido, limpieza["area_min"])
     return (mapa >= umbral) & valido
+
+
+def zonas_candidatas(mapa, valido, limpieza, k=3, area_min=0.001):
+    """Las k manchas más grandes tras la misma limpieza del modelo (sin quedarse solo con la mayor).
+    Devuelve una lista de máscaras ordenadas de mayor a menor; se descartan las de menos del 0.1 % de la foto.
+    La zona 1 es exactamente la máscara que da el modelo; las zonas 2 y 3 son las que la limpieza descarta."""
+    pred = _morfologia(mapa >= limpieza["umbral"])
+    etiquetas, n = ndimage.label(pred)
+    if n == 0:
+        return []
+    tamanos = ndimage.sum(pred, etiquetas, range(1, n + 1))     # igual que limpiar: la zona 1 es su máscara
+    orden = np.argsort(-tamanos)[:k]
+    return [(etiquetas == i + 1) & valido for i in orden if tamanos[i] >= area_min * valido.sum()]
 
 
 # ---------------------------------------------------------------------------

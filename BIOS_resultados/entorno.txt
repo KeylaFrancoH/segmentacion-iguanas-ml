@@ -1,4 +1,4 @@
-# Fecha: 2026-12-08 15:31
+# Fecha: 2026-12-10 11:48
 # Python 3.11.18 | packaged by Anaconda, Inc. | (main, Oct 26 2026, 18:13:29) [MSC v.1942 64 bit (AMD64)]
 # Windows-10-10.0.26300-SP0
 # Ejecutable: C:\Users\Keyla\miniconda3\envs\iguanas-ml\python.exe
@@ -80,6 +80,7 @@ nest-asyncio2==1.7.4
 networkx==3.6.1
 notebook_shim==0.2.4
 numpy==2.4.6
+opencv-python-headless==5.1.0.95
 openpyxl==3.1.5
 overrides==7.7.0
 packaging==26.3
@@ -119,6 +120,7 @@ soupsieve==4.1.4
 stack-data==0.6.3
 starlette==1.10.0
 streamlit==1.68.0
+streamlit-image-coordinates==0.4.1
 terminado==0.18.1
 threadpoolctl==3.8.0
 tifffile==2026.3.3

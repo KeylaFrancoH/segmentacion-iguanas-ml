@@ -21,6 +21,8 @@
     512,
     384
   ],
+  "aumentos": 0,
+  "filtros_escalados": true,
   "entradas": [
     "R",
     "G",

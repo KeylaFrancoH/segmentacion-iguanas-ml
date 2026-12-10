@@ -69,3 +69,6 @@ entregables_proyecto/
 
 # Análisis y figuras generados para el informe final (el informe va en entregables_proyecto/)
 BIOS_resultados/informe/
+
+# Copia de los resultados calculados con GPU antes de volver a ejecutar en CPU (no se sube)
+respaldo_resultados_gpu/

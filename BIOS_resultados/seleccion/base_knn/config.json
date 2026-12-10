@@ -13,11 +13,13 @@
     "fondo_por_foto": 3000,
     "muestra_knn": 10000
   },
-  "evaluacion": "rejilla 1 de cada 2 filas y columnas",
+  "evaluacion": "rejilla de unos 256x192 puntos por foto",
   "resolucion": [
     512,
     384
   ],
+  "aumentos": 0,
+  "filtros_escalados": true,
   "entradas": [
     "R",
     "G",

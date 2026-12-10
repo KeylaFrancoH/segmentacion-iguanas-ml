@@ -24,9 +24,9 @@ import json
 import os
 
 import joblib
-import numpy as np
+import numpy as np # type: ignore
 import pandas as pd
-import streamlit as st
+import streamlit as st # type: ignore
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 from scipy import ndimage
 
@@ -224,19 +224,6 @@ def tamano_original(contenido: bytes, externa=False):
     return (abrir_subida(contenido) if externa else Image.open(io.BytesIO(contenido))).size
 
 
-def zonas_candidatas(mapa, valido, limpieza, k=3, area_min=0.001):
-    """Las k manchas más grandes tras la misma limpieza del modelo (sin quedarse solo con la mayor).
-    Devuelve una lista de máscaras ordenadas de mayor a menor; se descartan las de menos del 0.1 % de la foto.
-    La zona 1 es exactamente la máscara que da el modelo; las zonas 2 y 3 son las que la limpieza descarta."""
-    pred = F._morfologia(mapa >= limpieza["umbral"])
-    etiquetas, n = ndimage.label(pred)
-    if n == 0:
-        return []
-    tamanos = ndimage.sum(pred, etiquetas, range(1, n + 1))     # igual que F.limpiar: la zona 1 es su máscara
-    orden = np.argsort(-tamanos)[:k]
-    return [(etiquetas == i + 1) & valido for i in orden if tamanos[i] >= area_min * valido.sum()]
-
-
 COLORES_ZONA = [(255, 214, 0), (0, 200, 255), (255, 90, 160)]     # amarillo, celeste, rosa
 
 
@@ -401,7 +388,7 @@ def pagina_inicio():
                 origen = ("Predicción de la validación cruzada: la hizo un modelo entrenado sin las fotos "
                           f"de este lugar ({tabla.loc[foto, 'escena']}), igual que en el cuaderno 02.")
         pred = F.segmentar(mapa, valido, umbral, config.get("limpieza"))
-        zonas = zonas_candidatas(mapa, valido, config["limpieza"])
+        zonas = F.zonas_candidatas(mapa, valido, config["limpieza"])
         verdad = (F.leer_mascara(tabla.loc[foto, "mascara"], tamano=(valido.shape[1], valido.shape[0]))
                   if foto is not None else None)          # máscara humana (solo fotos del dataset)
         columnas = st.columns(3 if verdad is not None else 2)
