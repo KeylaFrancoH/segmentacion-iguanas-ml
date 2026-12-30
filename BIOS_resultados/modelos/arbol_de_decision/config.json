@@ -1,0 +1,15 @@
+{
+  "modelo": "Árbol de decisión",
+  "auc_roc_media": 0.6995048627779307,
+  "auc_roc_de": 0.06182092825379253,
+  "pr_auc_media": 0.02723535746448285,
+  "pr_auc_de": 0.017339033725486792,
+  "seg_entrenar_media": 133.8,
+  "seg_predecir_media": 20.58,
+  "params": {
+    "max_depth": 10
+  },
+  "combinaciones_probadas": 4,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

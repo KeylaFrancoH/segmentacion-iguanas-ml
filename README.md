@@ -46,6 +46,18 @@ conda activate iguanas-ml
 python -m ipykernel install --user --name iguanas-ml --display-name "Python (iguanas-ml)"
 ```
 
+**PyRadiomics.** No hay versión compilada para Python 3.11 en Windows, así que `pip install pyradiomics` falla. Se compila con las herramientas de C++ de Visual Studio (Build Tools 2022, carga de trabajo "Desarrollo de escritorio con C++"). En una terminal `cmd`, con el entorno ya creado:
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+set DISTUTILS_USE_SDK=1
+set MSSdk=1
+conda activate iguanas-ml
+python -m pip install --no-build-isolation pyradiomics==3.0.1
+```
+
+PyRadiomics no usa GPU; la extracción se acelera repartiendo las fotos entre los núcleos de la CPU. En Linux o macOS basta con `pip install --no-build-isolation pyradiomics==3.0.1`.
+
 ## Orden de ejecución
 
 1. **`01_analisis_y_particion.ipynb`**: descarga la versión 3 del dataset con `kagglehub` (no hace falta cuenta de Kaggle) y crea `BIOS_por_escenas/`: 16 lugares, 129 fotos de desarrollo en 5 pliegues y 19 de prueba (4 lugares).

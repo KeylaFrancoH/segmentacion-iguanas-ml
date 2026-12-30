@@ -1,0 +1,16 @@
+{
+  "modelo": "Gradient Boosting",
+  "auc_roc_media": 0.7712551868497914,
+  "auc_roc_de": 0.0743249240101429,
+  "pr_auc_media": 0.05356450880654292,
+  "pr_auc_de": 0.04692515184306563,
+  "seg_entrenar_media": 57.28000000000001,
+  "seg_predecir_media": 22.82,
+  "params": {
+    "max_depth": 6,
+    "learning_rate": 0.1
+  },
+  "combinaciones_probadas": 4,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

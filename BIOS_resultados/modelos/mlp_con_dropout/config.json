@@ -1,0 +1,20 @@
+{
+  "modelo": "MLP con dropout",
+  "auc_roc_media": 0.7495462871741904,
+  "auc_roc_de": 0.07432800313160372,
+  "pr_auc_media": 0.047301935082239004,
+  "pr_auc_de": 0.04392409670756663,
+  "seg_entrenar_media": 92.38,
+  "seg_predecir_media": 28.540000000000003,
+  "params": {
+    "capas": [
+      256,
+      128,
+      64
+    ],
+    "dropout": 0.4
+  },
+  "combinaciones_probadas": 8,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

@@ -1,0 +1,15 @@
+{
+  "modelo": "Regresión logística",
+  "auc_roc_media": 0.7509014728030106,
+  "auc_roc_de": 0.0661321329547371,
+  "pr_auc_media": 0.036089593638441685,
+  "pr_auc_de": 0.03121045216601231,
+  "seg_entrenar_media": 195.28,
+  "seg_predecir_media": 20.919999999999998,
+  "params": {
+    "C": 10.0
+  },
+  "combinaciones_probadas": 4,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

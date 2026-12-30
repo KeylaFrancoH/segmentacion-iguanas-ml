@@ -1,0 +1,34 @@
+{
+  "modelo": "Regresión logística",
+  "params": {
+    "C": 10.0
+  },
+  "umbral": 0.6456276743244707,
+  "criterio_modelo": "regla de un error estándar sobre la AUC-ROC media de 5 pliegues por lugar",
+  "criterio_umbral": "mayor IoU media por foto con puntajes fuera de pliegue (desarrollo)",
+  "auc_roc_media": 0.7509014728030106,
+  "auc_roc_de": 0.0661321329547371,
+  "pr_auc_media": 0.036089593638441685,
+  "pr_auc_de": 0.03121045216601231,
+  "iou_media_desarrollo": 0.036564234083255764,
+  "sensibilidad_media_desarrollo": 0.210414460120689,
+  "precision_media_desarrollo": 0.044736117887177754,
+  "mayor_auc_media": "Gradient Boosting",
+  "limite_un_ee": 0.7380160703479542,
+  "empatados": [
+    "Regresión logística",
+    "SVM",
+    "Random Forest",
+    "Gradient Boosting",
+    "MLP con dropout"
+  ],
+  "modelos_comparados": [
+    "Gradient Boosting",
+    "Random Forest",
+    "Regresión logística",
+    "MLP con dropout",
+    "SVM",
+    "Árbol de decisión",
+    "Naive Bayes"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "modelo": "Naive Bayes",
+  "auc_roc_media": 0.6006798674882763,
+  "auc_roc_de": 0.03471010925225537,
+  "pr_auc_media": 0.01337093791521311,
+  "pr_auc_de": 0.005364145268307524,
+  "seg_entrenar_media": 59.46,
+  "seg_predecir_media": 261.04,
+  "params": {
+    "transformar": true,
+    "var_smoothing": 1e-09
+  },
+  "combinaciones_probadas": 4,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

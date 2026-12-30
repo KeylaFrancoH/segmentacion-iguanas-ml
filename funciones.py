@@ -1,132 +1,80 @@
-"""Funciones comunes de los cuadernos 02 y 03 (y de la interfaz).
+"""Funciones compartidas por todos los cuadernos del proyecto de segmentación de iguanas.
 
-Todo lo que se usa en más de un lugar vive aquí, para que la selección de modelos (02),
-la prueba final (03) y la interfaz calculen las entradas, las métricas y la limpieza
-exactamente igual.
+Flujo:
+    01  organiza las fotos por lugar (escena) y fija la partición (5 pliegues + prueba)
+    02  convierte cada foto en una tabla: una fila por píxel con las características de PyRadiomics
+    03-09  un cuaderno por modelo: misma tabla, mismos pliegues, misma métrica (AUC)
+    10  compara los modelos y elige uno
+    11  prueba única en las 19 fotos de prueba
+    12  fotos nuevas de internet
+
+Todo lo que necesita ser igual para todos los modelos (lectura de datos, pliegues, muestreo de
+píxeles para entrenar, métricas y forma de guardar resultados) está aquí, así cada cuaderno de
+modelo solo define su modelo.
 """
-import hashlib
-import io
 import json
+import logging
 import platform
-import subprocess
-import sys
 import time
-import warnings
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from PIL import Image
 from scipy import ndimage
-from scipy.signal import fftconvolve
-from skimage.color import rgb2hsv, rgb2lab
-from skimage.feature import local_binary_pattern
-from skimage.filters import gabor_kernel
-from skimage.morphology import disk
-
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
-from sklearn.tree import DecisionTreeClassifier
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.naive_bayes import GaussianNB
 
 # ---------------------------------------------------------------------------
-# Rutas y ajustes generales
+# Rutas
 # ---------------------------------------------------------------------------
 PROYECTO = Path(__file__).resolve().parent
 RUTA_DATOS = PROYECTO / "BIOS_por_escenas"
 BIOS = RUTA_DATOS / "BIOS_RGB"
-RUTA_CARACT = PROYECTO / "caracteristicas"       # configurar() lo cambia a caracteristicas/<etiqueta>
+PARTICION = RUTA_DATOS / "particion_escenas.csv"
+RUTA_CARACT = PROYECTO / "caracteristicas"            # tablas de PyRadiomics (no se suben a git)
 RUTA_RESULTADOS = PROYECTO / "BIOS_resultados"
-RUTA_SELECCION = RUTA_RESULTADOS / "seleccion"
-RUTA_PRUEBA = RUTA_RESULTADOS / "prueba_final"
-CSV_EXPERIMENTOS = RUTA_RESULTADOS / "resultados_experimentos.csv"
-CONFIG_FINAL = RUTA_RESULTADOS / "config_final.json"
-MODELO_FINAL = RUTA_RESULTADOS / "modelo_final.joblib"
-REGISTRO_PRUEBA = RUTA_PRUEBA / "registro.json"
-
-# Datalake: catálogo del dataset (zona curada) y fotos subidas en la interfaz
-CATALOGO = RUTA_DATOS / "catalogo.csv"
-RUTA_SUBIDAS = PROYECTO / "BIOS_subidas"
-REGISTRO_SUBIDAS = RUTA_SUBIDAS / "registro_subidas.csv"
-FUENTE_DATASET = "kaggle hvelesaca/iguanadataset v3"
-DIST_CASI_IGUAL = 10            # bits distintos (de 256) para considerar dos fotos casi iguales
+RUTA_MODELOS = RUTA_RESULTADOS / "modelos"            # una carpeta por modelo (cuadernos 03-09)
+CSV_RESULTADOS = RUTA_RESULTADOS / "resultados_modelos.csv"
+RUTA_IMAGENES_NUEVAS = PROYECTO / "imagenes_nuevas"
 
 SEMILLA = 42
 N_PLIEGUES = 5
-# Los tamaños medidos en píxeles (filtros de las entradas, limpieza, contexto, margen de la
-# iguana) se definieron a 512 px de ancho; a otra resolución se escalan con el ancho de la foto
-# para cubrir la misma zona de la escena.
-ANCHO_REF = 512
-# Una foto subida más grande que el dataset se achica hasta 1440 px de lado mayor.
-LADO_MAX = 1440
-
-# Configuración de las entradas (ver configurar). La elegida es 512x384 sin aumento: las pruebas
-# a resolución original y con aumento de datos no la superaron (BIOS_resultados/pruebas/).
-RESOLUCION = (512, 384)         # "original" (1440x1080 o 640x480) o (ancho, alto)
-ESCALAR_FILTROS = True          # escalar los filtros de las entradas con el ancho de la foto
-# Aumento de datos: solo para las fotos de entrenamiento (nunca validación ni prueba).
-# Cada foto de desarrollo tiene AUMENTOS variantes de luz y color: <foto>_a1, <foto>_a2.
-AUMENTOS = 0
-
-
-def configurar(resolucion=None, aumentos=None, escalar_filtros=None):
-    """Cambia la resolución, el aumento o el escalado de filtros. Cada combinación guarda sus
-    características en su propia carpeta caracteristicas/<etiqueta>/, así no se mezclan."""
-    global RESOLUCION, AUMENTOS, ESCALAR_FILTROS, RUTA_CARACT, ANCHO, ALTO
-    if resolucion is not None:
-        RESOLUCION = resolucion if resolucion == "original" else tuple(resolucion)
-    if aumentos is not None:
-        AUMENTOS = int(aumentos)
-    if escalar_filtros is not None:
-        ESCALAR_FILTROS = bool(escalar_filtros)
-    # ANCHO, ALTO: tamaño fijo de trabajo (None con resolución original, que varía por foto)
-    ANCHO, ALTO = (None, None) if RESOLUCION == "original" else RESOLUCION
-    RUTA_CARACT = PROYECTO / "caracteristicas" / etiqueta_config()
-    return etiqueta_config()
-
-
-def etiqueta_config():
-    res = "original" if RESOLUCION == "original" else f"{RESOLUCION[0]}x{RESOLUCION[1]}"
-    return f"{res}_aum{AUMENTOS}" + ("_filtros_escalados" if ESCALAR_FILTROS and RESOLUCION == "original" else "")
-
-
-configurar()
-
-# Muestreo de píxeles para entrenar
-MAX_IGUANA_POR_FOTO = 3000
-FONDO_POR_FOTO = 3000
-MUESTRA_KNN = 10000             # k-NN es lento: se entrena con una muestra más pequeña
-
-
-
-def escala(forma):
-    """Cuántas veces más ancha es la foto que la referencia de 512 px."""
-    return forma[1] / ANCHO_REF
-
-
-def rejilla(forma):
-    """k-NN es lento: en la validación cruzada se evalúa en una rejilla regular con unos
-    256x192 puntos por foto (1 de cada 2 píxeles a 512 de ancho, 1 de cada 6 a 1440)."""
-    paso = max(1, round(2 * escala(forma)))
-    r = np.zeros(forma, bool)
-    r[::paso, ::paso] = True
-    return r
-
-BORDES_PROB = np.linspace(0, 1, 101)    # umbrales 0 %, 1 %, ..., 100 %
 
 # ---------------------------------------------------------------------------
-# Lectura de la partición por escenas (sale del cuaderno 01)
+# Tamaño de trabajo
+# ---------------------------------------------------------------------------
+# Todas las fotos (1440x1080 y 640x480, ambas 4:3) se llevan a 512x384.
+RESOLUCION = (512, 384)          # (ancho, alto)
+# Las características se calculan en TODOS los píxeles válidos (PASO = 1). Con PASO = 2 se
+# calcularían en 1 de cada 4 (rejilla), unas 4 veces más rápido.
+PASO = 1
+
+# ---------------------------------------------------------------------------
+# PyRadiomics
+# ---------------------------------------------------------------------------
+# Modo por píxel (voxel-based): para cada píxel se toma una ventana de
+# (2*radio+1) x (2*radio+1) píxeles a su alrededor y se calculan las características de esa
+# ventana. Se hace por separado en los canales R, G y B.
+CANALES = ("R", "G", "B")
+PARAMS_RADIOMICS = {
+    "kernelRadius": 2,           # ventana 5x5
+    "binWidth": 16,              # niveles de gris agrupados de 16 en 16 (0-255 -> 16 niveles) para las texturas
+    "force2D": True,             # las fotos son 2D
+    "maskedKernel": False,       # la ventana usa todos los píxeles vecinos, también los no válidos del borde
+    "voxelBatch": 5000,          # píxeles por lote (controla la memoria)
+}
+# Las de forma (shape) no se usan: describen una región completa, y un píxel no tiene forma.
+CLASES_RADIOMICS = ("firstorder", "glcm", "glrlm", "glszm", "gldm", "ngtdm")
+
+
+# ---------------------------------------------------------------------------
+# Lectura de la partición por lugares (sale del cuaderno 01)
 # ---------------------------------------------------------------------------
 def cargar_tabla():
-    """Una fila por foto: rutas, carpeta, lugar (escena), fold y conjunto."""
+    """Una fila por foto: rutas de foto y máscara, lugar (escena), pliegue y conjunto.
+    pliegue = -1 significa prueba."""
     assert BIOS.is_dir(), f"No encontré {BIOS}. Ejecuta primero 01_analisis_y_particion.ipynb."
-    part = pd.read_csv(RUTA_DATOS / "particion_escenas.csv", dtype={"numero": str})
+    part = pd.read_csv(PARTICION, dtype={"numero": str})
     part["numero"] = part["numero"].str.zfill(3)
     part = part.set_index("numero")
 
@@ -137,22 +85,23 @@ def cargar_tabla():
                                 "mascara": str(BIOS / carpeta / "GT" / f"{ruta.stem}.png"),
                                 "carpeta": carpeta}
     tabla = pd.DataFrame.from_dict(filas, orient="index").sort_index()
-    tabla.index.name = "foto"
+    tabla.index.name = "numero"
 
     assert len(tabla) == 148, f"Hay {len(tabla)} fotos, se esperaban 148."
     assert all(Path(m).exists() for m in tabla["mascara"]), "Hay fotos sin máscara."
     assert set(tabla.index) == set(part.index), "particion_escenas.csv no coincide con las fotos."
-
-    tabla["escena"] = part.loc[tabla.index, "lugar"]
-    tabla["fold"] = part.loc[tabla.index, "fold"].astype(int)            # -1 = prueba
-    tabla["particion_autor"] = part.loc[tabla.index, "particion_original"]
     assert (tabla["carpeta"] == part.loc[tabla.index, "particion_nueva"]).all()
-    tabla["conjunto"] = np.where(tabla["fold"] == -1, "prueba", "desarrollo")
+
+    tabla["lugar"] = part.loc[tabla.index, "lugar"]
+    tabla["pliegue"] = part.loc[tabla.index, "fold"].astype(int)
+    tabla["conjunto"] = np.where(tabla["pliegue"] == -1, "prueba", "desarrollo")
+    assert (tabla["conjunto"] == "desarrollo").sum() == 129
+    assert (tabla["conjunto"] == "prueba").sum() == 19
     return tabla
 
 
 # ---------------------------------------------------------------------------
-# Imágenes, máscaras y máscara de validez
+# Imágenes, máscaras y validez
 # ---------------------------------------------------------------------------
 def mascara_validez(img, negro_exacto=2, min_pixeles=500):
     """True = píxel válido. Quita las franjas negras del registro: píxeles con brillo <= 2
@@ -167,596 +116,616 @@ def mascara_validez(img, negro_exacto=2, min_pixeles=500):
 
 
 def preparar_imagen(img):
-    """Imagen PIL -> (rgb alto x ancho x 3 uint8, válido alto x ancho bool).
-    Con RESOLUCION = "original" la foto queda a su tamaño (solo si el lado mayor pasa de 1440 px,
-    como en fotos subidas, se achica a 1440 sin deformarla). Con (ancho, alto) se lleva a ese tamaño;
-    la validez se calcula a tamaño original y se achica por vecino más cercano."""
+    """Imagen PIL -> (rgb 384x512x3 uint8, válido 384x512 bool).
+    La validez se calcula a tamaño original y se achica por vecino más cercano."""
     img = img.convert("RGB")
-    if RESOLUCION != "original":
-        valido = Image.fromarray(mascara_validez(img)).resize(RESOLUCION, Image.NEAREST)
-        return np.array(img.resize(RESOLUCION, Image.BOX)), np.array(valido)
-    if max(img.size) > LADO_MAX:
-        f = LADO_MAX / max(img.size)
-        img = img.resize((round(img.width * f), round(img.height * f)), Image.BOX)
-    return np.array(img), mascara_validez(img)
+    valido = Image.fromarray(mascara_validez(img)).resize(RESOLUCION, Image.NEAREST)
+    return np.array(img.resize(RESOLUCION, Image.BOX)), np.array(valido)
 
 
-def leer_mascara(ruta, tamano=None):
-    m = Image.open(ruta).convert("L")
-    if tamano is not None:
-        m = m.resize(tamano, Image.NEAREST)
-    return np.array(m) > 127                 # True = iguana
+def leer_mascara(ruta):
+    """Máscara de referencia a 512x384, True = iguana."""
+    m = Image.open(ruta).convert("L").resize(RESOLUCION, Image.NEAREST)
+    return np.array(m) > 127
 
 
-# ---------------------------------------------------------------------------
-# Las 45 entradas de cada píxel
-# ---------------------------------------------------------------------------
-NOMBRES = (["R", "G", "B", "H", "S", "V", "L", "a", "b",
-            "media7", "variacion7", "variacion15", "bordes", "laplaciano"]
-           + [f"{c}_s{s}" for s in (2, 6, 12) for c in ("L", "a", "b")]
-           + ["variacion31"]
-           + ["contraste_L", "contraste_a", "contraste_b"]
-           + [f"lbp{k}" for k in range(10)]
-           + [f"gabor_f{f}_{t}" for f in (0.1, 0.25) for t in (0, 45, 90, 135)])
-
-_KERNELS_GABOR = {}
-
-
-def kernels_gabor(e=1.0):
-    """Kernels de Gabor (2 frecuencias x 4 direcciones); a escala e la frecuencia se divide por e."""
-    e = round(e, 3)
-    if e not in _KERNELS_GABOR:
-        _KERNELS_GABOR[e] = [gabor_kernel(frequency=f / e, theta=np.deg2rad(t))
-                             for f in (0.1, 0.25) for t in (0, 45, 90, 135)]
-    return _KERNELS_GABOR[e]
-
-
-def _impar(x):
-    return max(1, 2 * round((x - 1) / 2) + 1)
-
-
-def variacion_local(x, tam):
-    media = ndimage.uniform_filter(x, tam)
-    media2 = ndimage.uniform_filter(x * x, tam)
-    return np.sqrt(np.maximum(media2 - media * media, 0))
-
-
-def entradas(rgb):
-    """rgb alto x ancho x 3 uint8 -> alto x ancho x 45 float16 (a la resolución que llegue).
-    Los tamaños de los filtros están definidos a 512 px de ancho. Con ESCALAR_FILTROS se
-    multiplican por e = ancho / 512 (a 1440 px, e = 2.8): cada entrada mira la misma zona de la
-    escena que a 512, pero con el detalle de la resolución original. A 512 px, e = 1."""
-    e = escala(rgb.shape) if ESCALAR_FILTROS else 1.0
-    rgb01 = rgb.astype(np.float32) / 255
-    hsv = rgb2hsv(rgb01)
-    lab = rgb2lab(rgb01).astype(np.float32)
-    L = lab[..., 0]
-    # Bordes y Laplaciano: sobre L suavizado a la escala, y multiplicados por e y e² para que
-    # su magnitud no dependa de la resolución
-    Ls = ndimage.gaussian_filter(L, 0.5 * (e - 1)) if e > 1 else L
-    capas = [rgb01[..., 0], rgb01[..., 1], rgb01[..., 2],
-             hsv[..., 0], hsv[..., 1], hsv[..., 2],
-             lab[..., 0], lab[..., 1], lab[..., 2],
-             ndimage.uniform_filter(L, _impar(7 * e)),
-             variacion_local(L, _impar(7 * e)),
-             variacion_local(L, _impar(15 * e)),
-             e * np.hypot(ndimage.sobel(Ls, 0), ndimage.sobel(Ls, 1)),
-             e * e * ndimage.laplace(Ls)]
-    for s in (2, 6, 12):                                  # color del entorno a 3 escalas
-        for c in range(3):
-            capas.append(ndimage.gaussian_filter(lab[..., c], s * e))
-    capas.append(variacion_local(L, _impar(31 * e)))      # variación amplia
-    for c in range(3):                                    # contraste local
-        capas.append(lab[..., c] - ndimage.gaussian_filter(lab[..., c], 20 * e))
-    lbp = local_binary_pattern((L * 2.55).astype(np.uint8), P=8, R=max(1.0, e), method="uniform")
-    for k in range(10):                                   # frecuencia de cada micro-patrón
-        capas.append(ndimage.uniform_filter((lbp == k).astype(np.float32), _impar(15 * e)))
-    L01 = L / 100
-    for kern in kernels_gabor(e):                         # magnitud de Gabor, suavizada
-        real = fftconvolve(L01, np.real(kern), mode="same")
-        imag = fftconvolve(L01, np.imag(kern), mode="same")
-        capas.append(ndimage.gaussian_filter(np.hypot(real, imag), 4 * e))
-    return np.stack(capas, axis=-1).astype(np.float16)
+def rejilla(forma):
+    """True en los puntos de la rejilla (1 de cada PASO filas y columnas)."""
+    r = np.zeros(forma, bool)
+    r[::PASO, ::PASO] = True
+    return r
 
 
 # ---------------------------------------------------------------------------
-# Caché de características en disco (se calculan una sola vez)
+# PyRadiomics: de foto a tabla
 # ---------------------------------------------------------------------------
-def aumentar(rgb, k, semilla):
-    """Variante k de una foto de entrenamiento (aumento de datos). Devuelve (rgb, voltear).
-    k = 1: luz. Gamma 0.8-1.25, contraste ±20 %, brillo ±30 % y espejo horizontal.
-    k = 2: color y sombra. Temperatura de color ±12 % (más cálida o más fría), una sombra en
-           degradado que oscurece hasta 20-45 % un lado de la foto y brillo ±15 %.
-    La máscara y la validez no cambian, salvo el espejo, que se aplica igual a las tres."""
-    g = np.random.default_rng(semilla)
-    x = rgb.astype(np.float32) / 255
-    voltear = False
-    if k == 1:
-        x = x ** g.uniform(0.8, 1.25)
-        media = x.mean()
-        x = (x - media) * g.uniform(0.8, 1.2) + media
-        x = x * g.uniform(0.7, 1.3)
-        voltear = True
-    else:
-        t = g.uniform(-0.12, 0.12)
-        x = x * np.array([1 + t, 1, 1 - t], np.float32)
-        alto, ancho = x.shape[:2]
-        ang = g.uniform(0, 2 * np.pi)
-        yy, xx = np.mgrid[0:alto, 0:ancho].astype(np.float32)
-        d = np.cos(ang) * xx / ancho + np.sin(ang) * yy / alto
-        d = (d - d.min()) / (d.max() - d.min())
-        x = x * (1 - g.uniform(0.2, 0.45) * d)[..., None] * g.uniform(0.85, 1.15)
-    rgb_k = np.round(np.clip(x, 0, 1) * 255).astype(np.uint8)
-    return (rgb_k[:, ::-1] if voltear else rgb_k), voltear
+def _extractor():
+    from radiomics import featureextractor
+    logging.getLogger("radiomics").setLevel(logging.ERROR)
+    ext = featureextractor.RadiomicsFeatureExtractor(**PARAMS_RADIOMICS, verbose=False)
+    ext.disableAllFeatures()
+    for clase in CLASES_RADIOMICS:
+        ext.enableFeatureClassByName(clase)
+    return ext
 
 
-def _calcular_una(n, ruta_foto, ruta_mascara, aumentos, calcular, config):
-    """Entradas de una foto (y de sus variantes aumentadas, si es de desarrollo).
-    config: la configuración del proceso principal (los procesos de joblib empiezan con la de fábrica)."""
-    configurar(**config)
+def caracteristicas_imagen(rgb, valido):
+    """Características de los píxeles válidos (de la rejilla si PASO > 1).
+
+    Devuelve (X, nombres): X tiene forma (alto/PASO, ancho/PASO, n_caracteristicas) en float32;
+    los puntos no válidos quedan en NaN. Las 3 primeras columnas son el valor del píxel en R, G y B;
+    las demás son las de PyRadiomics de cada canal."""
+    import SimpleITK as sitk
+    sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)   # el paralelismo es por foto
+
+    puntos = rejilla(valido.shape) & valido
+    filas, cols = np.nonzero(puntos)
+    ext = _extractor()
+
+    columnas, nombres = [], []
+    for i, c in enumerate(CANALES):
+        columnas.append(rgb[filas, cols, i].astype(np.float32))
+        nombres.append(f"{c}_pixel")
+    mascara = sitk.GetImageFromArray(puntos.astype(np.uint8)[None])
+    for i, c in enumerate(CANALES):
+        imagen = sitk.GetImageFromArray(rgb[:, :, i].astype(np.float32)[None])
+        r = ext.execute(imagen, mascara, voxelBased=True)
+        for nombre in sorted(k for k, v in r.items() if isinstance(v, sitk.Image)):
+            mapa = sitk.GetArrayFromImage(r[nombre])[0]
+            # El mapa viene recortado al rectángulo de la máscara; su origen dice dónde empieza.
+            ox, oy = (int(round(v)) for v in r[nombre].GetOrigin()[:2])
+            columnas.append(mapa[filas - oy, cols - ox].astype(np.float32))
+            nombres.append(f"{c}_{nombre.replace('original_', '')}")
+
+    alto, ancho = valido.shape
+    X = np.full((alto // PASO, ancho // PASO, len(nombres)), np.nan, np.float32)
+    X[filas // PASO, cols // PASO] = np.stack(columnas, axis=1)
+    return X, nombres
+
+
+def _calcular_una(numero, ruta_foto, ruta_mascara):
+    t = time.time()
     rgb, valido = preparar_imagen(Image.open(ruta_foto))
-    # Las máscaras del dataset están todas a 1024x768 (la resolución en que se anotaron): se llevan
-    # al tamaño de la foto por vecino más cercano, para que sigan siendo binarias
-    mascara = leer_mascara(ruta_mascara, tamano=(rgb.shape[1], rgb.shape[0]))
-    if calcular:
-        np.save(RUTA_CARACT / f"{n}.npy", entradas(rgb))
-    salida = [(n, valido, mascara)]
-    for k in range(1, aumentos + 1):
-        clave = f"{n}_a{k}"
-        rgb_k, voltear = aumentar(rgb, k, SEMILLA * 1000 + int(n) * 10 + k)
-        if calcular:
-            np.save(RUTA_CARACT / f"{clave}.npy", entradas(rgb_k))
-        v, m = (valido[:, ::-1].copy(), mascara[:, ::-1].copy()) if voltear else (valido, mascara)
-        salida.append((clave, v, m))
-    return salida
+    X, nombres = caracteristicas_imagen(rgb, valido)
+    m = leer_mascara(ruta_mascara)
+    np.save(RUTA_CARACT / f"{numero}.npy", X)
+    np.savez_compressed(RUTA_CARACT / f"{numero}_mascaras.npz",
+                        mascara=m[::PASO, ::PASO], valido=valido[::PASO, ::PASO])
+    return numero, nombres, time.time() - t
 
 
-def calcular_caracteristicas(tabla, forzar=False, n_jobs=6):
-    """Guarda caracteristicas/<foto>.npy (45 entradas, tamaño original), las variantes aumentadas
-    <foto>_a1.npy y <foto>_a2.npy de las fotos de desarrollo, y caracteristicas/mascaras_validos.npz.
-    Solo calcula las fotos que falten (o todas si forzar=True). n_jobs=6 porque cada foto de
-    1440x1080 ocupa cerca de 1 GB de memoria mientras se calcula."""
+def calcular_caracteristicas(tabla, n_jobs=-1, forzar=False):
+    """Calcula y guarda en caracteristicas/ la tabla de cada foto de `tabla` que falte.
+    Solo se debe llamar con fotos de desarrollo hasta la prueba final."""
     from joblib import Parallel, delayed
-    RUTA_CARACT.mkdir(parents=True, exist_ok=True)
-    config = {"resolucion": RESOLUCION, "aumentos": AUMENTOS, "escalar_filtros": ESCALAR_FILTROS}
-    info = {"nombres": NOMBRES, "resolucion": RESOLUCION if RESOLUCION == "original" else list(RESOLUCION), "lado_max": LADO_MAX,
-            "aumentos": AUMENTOS, "version_aumentos": 1, "escalar_filtros": ESCALAR_FILTROS}
-    ruta_info = RUTA_CARACT / "info.json"
-    if ruta_info.exists() and json.loads(ruta_info.read_text(encoding="utf-8")) != info:
-        print("Las características guardadas usan otras entradas, resolución o aumentos: se recalculan.")
-        forzar = True
-    ruta_mv = RUTA_CARACT / "mascaras_validos.npz"
-    aumentos = {n: AUMENTOS if tabla.loc[n, "conjunto"] == "desarrollo" else 0 for n in tabla.index}
-    claves = {n: [n] + [f"{n}_a{k}" for k in range(1, aumentos[n] + 1)] for n in tabla.index}
-    faltan = {n for n in tabla.index
-              if forzar or not all((RUTA_CARACT / f"{c}.npy").exists() for c in claves[n])}
-    if not faltan and ruta_mv.exists():
-        print(f"Características ya calculadas ({len(tabla)} fotos) en {RUTA_CARACT}")
-        return
-    t0 = time.time()
-    res = Parallel(n_jobs=n_jobs)(delayed(_calcular_una)(n, tabla.loc[n, "foto"], tabla.loc[n, "mascara"],
-                                                         aumentos[n], n in faltan, config)
-                                  for n in tabla.index)
-    mv = {}
-    for salida in res:
-        for clave, valido, mascara in salida:
-            mv[f"v_{clave}"] = valido
-            mv[f"m_{clave}"] = mascara
-    np.savez_compressed(ruta_mv, **mv)
-    ruta_info.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"Características de {len(faltan)} fotos (y sus variantes) calculadas en {time.time() - t0:.0f} s")
+    RUTA_CARACT.mkdir(exist_ok=True)
+    faltan = [n for n in tabla.index
+              if forzar or not (RUTA_CARACT / f"{n}.npy").exists()
+              or not (RUTA_CARACT / f"{n}_mascaras.npz").exists()]
+    if not faltan:
+        return pd.DataFrame(columns=["numero", "segundos"])
+    res = Parallel(n_jobs=n_jobs, verbose=5)(
+        delayed(_calcular_una)(n, tabla.loc[n, "foto"], tabla.loc[n, "mascara"]) for n in faltan)
+    nombres = res[0][1]
+    assert all(r[1] == nombres for r in res), "Las fotos dieron columnas distintas."
+    ruta_nombres = RUTA_CARACT / "nombres.json"
+    if ruta_nombres.exists():
+        assert leer_json(ruta_nombres)["nombres"] == nombres, "Cambió la lista de características."
+    guardar_json(ruta_nombres, {"nombres": nombres, "params_radiomics": PARAMS_RADIOMICS,
+                                "clases": list(CLASES_RADIOMICS), "resolucion": RESOLUCION,
+                                "paso": PASO})
+    return pd.DataFrame([(r[0], r[2]) for r in res], columns=["numero", "segundos"])
 
 
+def rellenar_4_3(img):
+    """Lleva la imagen a proporción 4:3 agregando franjas negras (sin deformarla). Las fotos BIOS ya
+    son 4:3 y no cambian. Las franjas negras tocan el borde, así que mascara_validez las descarta."""
+    img = img.convert("RGB")
+    ancho, alto = img.size
+    nuevo_ancho, nuevo_alto = max(ancho, round(alto * 4 / 3)), max(alto, round(ancho * 3 / 4))
+    if (nuevo_ancho, nuevo_alto) == (ancho, alto):
+        return img
+    lienzo = Image.new("RGB", (nuevo_ancho, nuevo_alto), (0, 0, 0))
+    lienzo.paste(img, ((nuevo_ancho - ancho) // 2, (nuevo_alto - alto) // 2))
+    return lienzo
+
+
+def caracteristicas_archivo(ruta, destino):
+    """Imagen nueva (sin máscara): la lleva a 4:3 con franjas negras, calcula sus características con
+    la misma configuración y las guarda en `destino` (.npz con X, rgb y valido). Si ya existe, no la recalcula."""
+    destino = Path(destino)
+    if destino.exists():
+        return destino, 0.0
+    t = time.time()
+    rgb, valido = preparar_imagen(rellenar_4_3(Image.open(ruta)))
+    X, nombres = caracteristicas_imagen(rgb, valido)
+    assert nombres == nombres_caracteristicas(), "Las columnas no coinciden con las del entrenamiento."
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(destino, X=X, rgb=rgb, valido=valido)
+    return destino, time.time() - t
+
+
+def predecir_mapa(modelo, X, valido):
+    """Mapa de puntaje (alto x ancho) de una foto a partir de su tabla de características.
+    NaN fuera de los píxeles válidos."""
+    Xv = np.nan_to_num(X[valido].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    mapa = np.full(valido.shape, np.nan, np.float32)
+    mapa[valido] = puntaje(modelo, Xv)
+    return mapa
+
+
+def nombres_caracteristicas():
+    return leer_json(RUTA_CARACT / "nombres.json")["nombres"]
+
+
+def tabla_foto(numero):
+    """La foto como tabla: una fila por píxel válido, con su posición en la foto
+    a 512x384 (fila, columna), la etiqueta de la máscara (1 = iguana) y las 282 características."""
+    X = np.load(RUTA_CARACT / f"{numero}.npy")
+    mv = np.load(RUTA_CARACT / f"{numero}_mascaras.npz")
+    v = mv["valido"]
+    gi, gj = np.nonzero(v)
+    tabla = pd.DataFrame(X[v], columns=nombres_caracteristicas())
+    tabla.insert(0, "numero", numero)
+    tabla.insert(1, "fila", gi * PASO)
+    tabla.insert(2, "columna", gj * PASO)
+    tabla.insert(3, "iguana", mv["mascara"][v].astype(int))
+    return tabla
+
+
+# ---------------------------------------------------------------------------
+# Datos y pliegues
+# ---------------------------------------------------------------------------
 @dataclass
 class Datos:
-    tabla: pd.DataFrame          # solo las fotos cargadas (originales)
-    X: dict                      # foto o variante -> alto x ancho x 45 (float16, leído desde disco)
-    mascaras: dict               # foto o variante -> alto x ancho bool (True = iguana)
-    validos: dict                # foto o variante -> alto x ancho bool (True = píxel válido)
-    variantes: dict              # foto -> [foto_a1, foto_a2] (vacía en las fotos de prueba)
-
-    def con_variantes(self, fotos):
-        """Las fotos de entrenamiento más sus variantes aumentadas."""
-        return [c for n in fotos for c in [n] + self.variantes.get(n, [])]
+    tabla: pd.DataFrame          # fotos cargadas
+    X: dict                      # numero -> (384, 512, n) float32 (leído de disco bajo demanda)
+    mascaras: dict               # numero -> (384, 512) bool, True = iguana
+    validos: dict                # numero -> (384, 512) bool, True = píxel válido
+    nombres: list
 
 
 def cargar_datos(conjuntos=("desarrollo",)):
-    """Carga características, máscaras y validez de las fotos de los conjuntos pedidos.
-    El cuaderno 02 solo carga 'desarrollo': las máscaras de prueba no se leen."""
+    """Carga las tablas ya calculadas. Por defecto solo las 129 fotos de desarrollo:
+    las de prueba no se leen hasta el cuaderno 11."""
     tabla = cargar_tabla()
-    calcular_caracteristicas(tabla)
     tabla = tabla[tabla["conjunto"].isin(conjuntos)].copy()
-    mv = np.load(RUTA_CARACT / "mascaras_validos.npz")
-    variantes = {n: [f"{n}_a{k}" for k in range(1, AUMENTOS + 1)] if tabla.loc[n, "conjunto"] == "desarrollo"
-                 else [] for n in tabla.index}
-    claves = [c for n in tabla.index for c in [n] + variantes[n]]
-    X = {c: np.load(RUTA_CARACT / f"{c}.npy", mmap_mode="r") for c in claves}
-    mascaras = {c: mv[f"m_{c}"] for c in claves}
-    validos = {c: mv[f"v_{c}"] for c in claves}
-    return Datos(tabla, X, mascaras, validos, variantes)
+    faltan = [n for n in tabla.index if not (RUTA_CARACT / f"{n}.npy").exists()]
+    assert not faltan, f"Faltan características de {len(faltan)} fotos. Ejecuta el cuaderno 02."
+    X, mascaras, validos = {}, {}, {}
+    for n in tabla.index:
+        X[n] = np.load(RUTA_CARACT / f"{n}.npy", mmap_mode="r")
+        mv = np.load(RUTA_CARACT / f"{n}_mascaras.npz")
+        mascaras[n], validos[n] = mv["mascara"], mv["valido"]
+    return Datos(tabla, X, mascaras, validos, nombres_caracteristicas())
 
 
 def crear_pliegues(datos):
-    """Los 5 folds del cuaderno 01 (columna fold): cada lugar completo en un solo fold."""
+    """Los 5 pliegues del cuaderno 01: cada lugar completo cae en un solo pliegue."""
     dev = datos.tabla[datos.tabla["conjunto"] == "desarrollo"]
     pliegues = []
-    for k in sorted(dev["fold"].unique()):
-        val = list(dev.index[dev["fold"] == k])
-        ent = list(dev.index[dev["fold"] != k])
-        assert not set(dev.loc[ent, "escena"]) & set(dev.loc[val, "escena"])
+    for k in sorted(dev["pliegue"].unique()):
+        val = list(dev.index[dev["pliegue"] == k])
+        ent = list(dev.index[dev["pliegue"] != k])
+        assert not set(dev.loc[ent, "lugar"]) & set(dev.loc[val, "lugar"])
         pliegues.append((ent, val))
     assert len(pliegues) == N_PLIEGUES
     return pliegues
 
 
+# Muestreo de píxeles para entrenar: igual para todos los modelos
+IGUANA_POR_FOTO = 3000
+FONDO_POR_FOTO = 3000
+
+
+def muestra_entrenamiento(datos, fotos, semilla=SEMILLA, iguana_por_foto=IGUANA_POR_FOTO,
+                          fondo_por_foto=FONDO_POR_FOTO):
+    """Hasta 3000 puntos de iguana y 3000 de fondo (válidos) por foto. Así la iguana, que ocupa
+    poco de cada foto, queda equilibrada con el fondo y cada foto pesa lo mismo."""
+    g = np.random.default_rng(semilla)
+    Xs, ys = [], []
+    for n in fotos:
+        v, m = datos.validos[n], datos.mascaras[n]
+        iguana = np.flatnonzero((m & v).ravel())
+        fondo = np.flatnonzero((~m & v).ravel())
+        iguana = g.choice(iguana, min(len(iguana), iguana_por_foto), replace=False)
+        fondo = g.choice(fondo, min(len(fondo), fondo_por_foto), replace=False)
+        planos = np.asarray(datos.X[n]).reshape(-1, len(datos.nombres))
+        Xs.append(planos[np.concatenate([iguana, fondo])])
+        ys.append(np.concatenate([np.ones(len(iguana)), np.zeros(len(fondo))]))
+    X = np.vstack(Xs).astype(np.float32)
+    return np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0), np.concatenate(ys).astype(int)
+
+
+def puntos_validos(datos, numero):
+    """(X, y) de todos los puntos válidos de una foto, para evaluar."""
+    v = datos.validos[numero]
+    X = np.asarray(datos.X[numero])[v].astype(np.float32)
+    return np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0), datos.mascaras[numero][v].astype(int)
+
+
 # ---------------------------------------------------------------------------
 # Métricas
 # ---------------------------------------------------------------------------
+def auc_roc(y, puntaje):
+    from sklearn.metrics import roc_auc_score
+    return float(roc_auc_score(y, puntaje)) if 0 < y.sum() < len(y) else np.nan
+
+
+def pr_auc(y, puntaje):
+    """Área bajo la curva precisión-sensibilidad (precisión promedio)."""
+    from sklearn.metrics import average_precision_score
+    return float(average_precision_score(y, puntaje)) if y.sum() > 0 else np.nan
+
+
 def iou(pred, verdad):
     union = np.logical_or(pred, verdad).sum()
     return float(np.logical_and(pred, verdad).sum() / union) if union > 0 else 1.0
 
 
-def dice(pred, verdad):
-    total = pred.sum() + verdad.sum()
-    return float(2 * np.logical_and(pred, verdad).sum() / total) if total > 0 else 1.0
-
-
-def sensibilidad(pred, verdad):
-    """Parte de la iguana que se marca: VP / (VP + FN)."""
-    total = verdad.sum()
-    return float(np.logical_and(pred, verdad).sum() / total) if total > 0 else 0.0
-
-
-def precision(pred, verdad):
-    """Parte de lo marcado que es iguana: VP / (VP + FP). Si no se marca nada, 0."""
-    total = pred.sum()
-    return float(np.logical_and(pred, verdad).sum() / total) if total > 0 else 0.0
-
-
-def conteos(puntaje, verdad, bordes):
-    """Cuántos píxeles de iguana y de fondo caen en cada cajita de puntaje."""
-    return np.histogram(puntaje[verdad], bordes)[0], np.histogram(puntaje[~verdad], bordes)[0]
-
-
-def iou_dice_por_umbral(pos, neg, sentido="mayor"):
-    """IoU y Dice para cada umbral (borde izquierdo de cada cajita).
-    sentido='mayor': iguana si puntaje >= umbral; 'menor': iguana si puntaje < umbral."""
-    if sentido == "mayor":
-        vp = np.cumsum(pos[::-1])[::-1]
-        fp = np.cumsum(neg[::-1])[::-1]
-    else:
-        vp = np.concatenate([[0], np.cumsum(pos)[:-1]])
-        fp = np.concatenate([[0], np.cumsum(neg)[:-1]])
-    fn = pos.sum() - vp
-    return vp / np.maximum(vp + fp + fn, 1), 2 * vp / np.maximum(2 * vp + fp + fn, 1)
+def puntaje(modelo, X):
+    """Puntaje de iguana: probabilidad si el modelo la da; si no (SVM), la distancia a la frontera.
+    La AUC solo necesita que el puntaje ordene bien los píxeles."""
+    if hasattr(modelo, "predict_proba"):
+        return modelo.predict_proba(X)[:, 1]
+    return modelo.decision_function(X)
 
 
 # ---------------------------------------------------------------------------
-# Modelos
+# Validación cruzada: igual para todos los modelos
 # ---------------------------------------------------------------------------
-# Todos los modelos se entrenan y predicen en CPU, como se planteó en el diseño (Tarea 3, RNF4).
-# Gradient Boosting usa XGBoost con su método por histogramas en CPU.
-
-PARAMS_BASE = {
-    "Regresión logística": {"C": 1.0},
-    "Árbol de decisión": {"max_depth": 12, "min_samples_leaf": 50},
-    "Random Forest": {"n_estimators": 100, "max_depth": 15, "min_samples_leaf": 20},
-    "Gradient Boosting": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
-    "k-NN": {"n_neighbors": 15},
-    "Naive Bayes": {"var_smoothing": 1e-9},
-    # Gradient Boosting con las mejoras 1, 2 y 3 (ver SegmentadorMejorado)
-    "GB mejorado": {"gb": {"n_estimators": 200, "learning_rate": 0.1, "max_leaves": 31},
-                    "fondo_por_foto": 15000, "negativos_dificiles": 5000,
-                    "relativas": True, "contexto": True},
-}
+def separar_validacion_interna(datos, fotos, semilla, fraccion=0.2):
+    """Separa ~20 % de los LUGARES de las fotos de entrenamiento como validación interna.
+    La usa el MLP para sus curvas de error y para detenerse a tiempo, sin mirar el pliegue
+    de validación (que solo sirve para medir)."""
+    lugares = sorted(datos.tabla.loc[fotos, "lugar"].unique())
+    g = np.random.default_rng(semilla)
+    n_val = max(1, round(len(lugares) * fraccion))
+    lug_val = set(g.choice(lugares, n_val, replace=False))
+    interna = [n for n in fotos if datos.tabla.loc[n, "lugar"] in lug_val]
+    resto = [n for n in fotos if datos.tabla.loc[n, "lugar"] not in lug_val]
+    return resto, interna
 
 
-def crear_modelo(nombre, params=None):
-    p = dict(PARAMS_BASE[nombre] if params is None else params)
+def validacion_cruzada(nombre, crear_modelo, datos, params=None, validacion_interna=False, verbose=True):
+    """Validación cruzada agrupada por lugar con los 5 pliegues del cuaderno 01.
+
+    crear_modelo(): devuelve un modelo nuevo sin entrenar (fit y predict_proba o decision_function).
+    En cada pliegue se entrena con la muestra de las fotos de entrenamiento y se calcula el puntaje
+    de TODOS los píxeles válidos de las fotos de validación.
+    validacion_interna=True (MLP): el modelo recibe fit(X, y, X_val, y_val) con lugares apartados
+    de las fotos de entrenamiento; el pliegue de validación no se usa para entrenar.
+
+    Métricas por pliegue: AUC-ROC y PR-AUC con todos los puntos de validación juntos."""
+    pliegues = crear_pliegues(datos)
+    filas_pliegue, filas_foto, mapas, historiales = [], [], {}, []
+    for k, (ent, val) in enumerate(pliegues):
+        t0 = time.time()
+        modelo = crear_modelo()
+        if validacion_interna:
+            resto, interna = separar_validacion_interna(datos, ent, SEMILLA + k)
+            Xe, ye = muestra_entrenamiento(datos, resto, semilla=SEMILLA + k)
+            Xi, yi = muestra_entrenamiento(datos, interna, semilla=SEMILLA + 100 + k)
+            modelo.fit(Xe, ye, Xi, yi)
+        else:
+            Xe, ye = muestra_entrenamiento(datos, ent, semilla=SEMILLA + k)
+            modelo.fit(Xe, ye)
+        historiales.append(getattr(modelo, "historial_", None))
+        t_ent = time.time() - t0
+
+        t0 = time.time()
+        ys, ps = [], []
+        for n in val:
+            Xn, yn = puntos_validos(datos, n)
+            pn = puntaje(modelo, Xn).astype(np.float32)
+            ys.append(yn)
+            ps.append(pn)
+            mapa = np.full(datos.validos[n].shape, np.nan, np.float32)
+            mapa[datos.validos[n]] = pn
+            mapas[n] = mapa
+            filas_foto.append({"numero": n, "lugar": datos.tabla.loc[n, "lugar"], "pliegue": k,
+                               "auc_roc": auc_roc(yn, pn), "pr_auc": pr_auc(yn, pn),
+                               "pct_iguana": float(yn.mean() * 100)})
+        t_pred = time.time() - t0
+        y_all, p_all = np.concatenate(ys), np.concatenate(ps)
+        filas_pliegue.append({"pliegue": k,
+                              "lugares_val": ", ".join(sorted(datos.tabla.loc[val, "lugar"].unique())),
+                              "fotos_val": len(val), "filas_entrenamiento": len(ye),
+                              "auc_roc": auc_roc(y_all, p_all), "pr_auc": pr_auc(y_all, p_all),
+                              "seg_entrenar": round(t_ent, 1), "seg_predecir": round(t_pred, 1)})
+        if verbose:
+            print(f"  [{nombre}] pliegue {k}: AUC-ROC {filas_pliegue[-1]['auc_roc']:.3f}  "
+                  f"PR-AUC {filas_pliegue[-1]['pr_auc']:.3f}  ({t_ent:.0f} s entrenar, {t_pred:.0f} s predecir)")
+
+    por_pliegue = pd.DataFrame(filas_pliegue)
+    resumen = {"modelo": nombre,
+               "auc_roc_media": por_pliegue["auc_roc"].mean(), "auc_roc_de": por_pliegue["auc_roc"].std(ddof=1),
+               "pr_auc_media": por_pliegue["pr_auc"].mean(), "pr_auc_de": por_pliegue["pr_auc"].std(ddof=1),
+               "seg_entrenar_media": por_pliegue["seg_entrenar"].mean(),
+               "seg_predecir_media": por_pliegue["seg_predecir"].mean(),
+               "params": json.dumps(params, default=str, ensure_ascii=False) if params else ""}
+    print(f"[{nombre}] {resumen['params']}  AUC-ROC {resumen['auc_roc_media']:.3f} ± {resumen['auc_roc_de']:.3f}   "
+          f"PR-AUC {resumen['pr_auc_media']:.3f} ± {resumen['pr_auc_de']:.3f}")
+    return {"resumen": resumen, "params": params, "por_pliegue": por_pliegue,
+            "por_foto": pd.DataFrame(filas_foto), "mapas": mapas, "historiales": historiales}
+
+
+def buscar_hiperparametros(nombre, crear_modelo, rejilla_params, datos, validacion_interna=False):
+    """Prueba cada combinación de `rejilla_params` (lista de diccionarios) con la MISMA validación
+    cruzada y se queda con la de mayor AUC-ROC media. crear_modelo(**params) devuelve el modelo.
+
+    Guarda en BIOS_resultados/modelos/<nombre>/:
+      busqueda.csv                    todas las combinaciones probadas
+      metricas_por_pliegue.csv        de la mejor combinación
+      metricas_por_foto.csv           de la mejor combinación
+      puntajes_fuera_de_pliegue.npz   mapas de puntaje de la mejor (para umbral e IoU en el cuaderno 10)
+      config.json                     resumen y parámetros de la mejor
+    y agrega la fila del modelo a BIOS_resultados/resultados_modelos.csv."""
+    resultados = []
+    for i, p in enumerate(rejilla_params, 1):
+        print(f"Combinación {i}/{len(rejilla_params)}")
+        resultados.append(validacion_cruzada(nombre, lambda p=p: crear_modelo(**p), datos, params=p,
+                                             validacion_interna=validacion_interna))
+    busqueda = pd.DataFrame([r["resumen"] for r in resultados])
+    mejor = resultados[int(busqueda["auc_roc_media"].values.argmax())]
+
+    carpeta = RUTA_MODELOS / nombre_carpeta(nombre)
+    carpeta.mkdir(parents=True, exist_ok=True)
+    busqueda.to_csv(carpeta / "busqueda.csv", index=False)
+    mejor["por_pliegue"].to_csv(carpeta / "metricas_por_pliegue.csv", index=False)
+    mejor["por_foto"].to_csv(carpeta / "metricas_por_foto.csv", index=False)
+    np.savez_compressed(carpeta / "puntajes_fuera_de_pliegue.npz", **mejor["mapas"])
+    guardar_json(carpeta / "config.json", {**mejor["resumen"], "params": mejor["params"],
+                                           "combinaciones_probadas": len(rejilla_params),
+                                           "iguana_por_foto": IGUANA_POR_FOTO, "fondo_por_foto": FONDO_POR_FOTO})
+    registrar_resultado({**mejor["resumen"], "combinaciones_probadas": len(rejilla_params)})
+    print(f"\nMejor: {mejor['params']}  ->  AUC-ROC {mejor['resumen']['auc_roc_media']:.3f}")
+    return busqueda, mejor, resultados
+
+
+def nombre_carpeta(nombre):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", nombre).encode("ascii", "ignore").decode()
+    return "".join(ch if ch.isalnum() else "_" for ch in s.lower()).strip("_")
+
+
+def registrar_resultado(resumen):
+    """Agrega (o reemplaza) la fila del modelo en resultados_modelos.csv."""
+    RUTA_RESULTADOS.mkdir(exist_ok=True)
+    fila = pd.DataFrame([resumen])
+    if CSV_RESULTADOS.exists():
+        viejo = pd.read_csv(CSV_RESULTADOS)
+        fila = pd.concat([viejo[viejo["modelo"] != resumen["modelo"]], fila], ignore_index=True)
+    fila.to_csv(CSV_RESULTADOS, index=False)
+
+
+def grafico_pliegues(busqueda, por_pliegue, titulo, ruta=None):
+    """Izquierda: AUC-ROC media ± DE de cada combinación. Derecha: AUC-ROC y PR-AUC por pliegue de la mejor."""
+    import matplotlib.pyplot as plt
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 3.8))
+    etiquetas = [str(p)[:45] for p in busqueda["params"]]
+    a1.barh(range(len(busqueda)), busqueda["auc_roc_media"], xerr=busqueda["auc_roc_de"], color="#4C72B0")
+    a1.set_yticks(range(len(busqueda)), etiquetas, fontsize=7)
+    a1.axvline(0.5, color="gray", ls="--", lw=1)
+    a1.set_xlabel("AUC-ROC (media ± DE, 5 pliegues)"); a1.set_title("Combinaciones probadas")
+    x = np.arange(len(por_pliegue))
+    a2.bar(x - 0.2, por_pliegue["auc_roc"], 0.4, label="AUC-ROC", color="#4C72B0")
+    a2.bar(x + 0.2, por_pliegue["pr_auc"], 0.4, label="PR-AUC", color="#DD8452")
+    a2.set_xticks(x, [f"P{k}" for k in por_pliegue["pliegue"]]); a2.set_ylim(0, 1)
+    a2.set_title("Mejor combinación, por pliegue"); a2.legend()
+    fig.suptitle(titulo); plt.tight_layout()
+    if ruta is not None:
+        plt.savefig(ruta, dpi=120)
+    plt.show()
+
+
+# ---------------------------------------------------------------------------
+# MLP con dropout después de cada capa oculta (PyTorch, CPU)
+# ---------------------------------------------------------------------------
+class MLPDropout:
+    """Red neuronal densa: [Lineal -> ReLU -> Dropout] por cada capa oculta, y una salida.
+
+    Cada capa oculta lleva su propio Dropout. Las entradas se estandarizan con la media y la
+    desviación del entrenamiento. Se entrena con Adam y entropía cruzada binaria (con peso para
+    equilibrar iguana y fondo). En cada época se guarda la pérdida de entrenamiento y la de
+    validación interna (historial_), y se para cuando la de validación deja de bajar durante
+    `paciencia` épocas, quedándose con los pesos de la mejor época."""
+
+    def __init__(self, capas=(256, 128, 64), dropout=0.3, lr=1e-3, decaimiento=1e-4,
+                 lote=2048, max_epocas=100, paciencia=10, semilla=SEMILLA):
+        self.capas, self.dropout, self.lr, self.decaimiento = tuple(capas), dropout, lr, decaimiento
+        self.lote, self.max_epocas, self.paciencia, self.semilla = lote, max_epocas, paciencia, semilla
+
+    def _red(self, n_entradas):
+        import torch.nn as nn
+        bloques, previo = [], n_entradas
+        for n in self.capas:
+            bloques += [nn.Linear(previo, n), nn.ReLU(), nn.Dropout(self.dropout)]
+            previo = n
+        bloques.append(nn.Linear(previo, 1))
+        return nn.Sequential(*bloques)
+
+    def _perdida_media(self, X, y, fn_perdida):
+        import torch
+        self.red_.eval()
+        total = 0.0
+        with torch.no_grad():
+            for i in range(0, len(X), 16384):
+                total += fn_perdida(self.red_(X[i:i + 16384]).squeeze(1), y[i:i + 16384]).item() * len(X[i:i + 16384])
+        return total / len(X)
+
+    def fit(self, X, y, X_val=None, y_val=None):
+        import copy
+        import torch
+        torch.manual_seed(self.semilla)
+        g = np.random.default_rng(self.semilla)
+        self.media_ = X.mean(0)
+        self.de_ = X.std(0) + 1e-6
+        Xt = torch.tensor((X - self.media_) / self.de_, dtype=torch.float32)
+        yt = torch.tensor(y, dtype=torch.float32)
+        hay_val = X_val is not None
+        if hay_val:
+            Xv = torch.tensor((X_val - self.media_) / self.de_, dtype=torch.float32)
+            yv = torch.tensor(y_val, dtype=torch.float32)
+
+        self.red_ = self._red(X.shape[1])
+        peso_pos = torch.tensor((len(y) - y.sum()) / max(y.sum(), 1), dtype=torch.float32)
+        fn_perdida = torch.nn.BCEWithLogitsLoss(pos_weight=peso_pos)
+        opt = torch.optim.Adam(self.red_.parameters(), lr=self.lr, weight_decay=self.decaimiento)
+
+        self.historial_ = {"epoca": [], "perdida_entrenamiento": [], "perdida_validacion": []}
+        mejor, mejor_estado, sin_mejora = np.inf, None, 0
+        for epoca in range(1, self.max_epocas + 1):
+            self.red_.train()
+            orden = g.permutation(len(Xt))
+            suma = 0.0
+            for i in range(0, len(orden), self.lote):
+                idx = torch.as_tensor(orden[i:i + self.lote])
+                opt.zero_grad()
+                perdida = fn_perdida(self.red_(Xt[idx]).squeeze(1), yt[idx])
+                perdida.backward()
+                opt.step()
+                suma += perdida.item() * len(idx)
+            p_ent = suma / len(Xt)       # con dropout activo, como se entrenó
+            p_val = self._perdida_media(Xv, yv, fn_perdida) if hay_val else np.nan
+            self.historial_["epoca"].append(epoca)
+            self.historial_["perdida_entrenamiento"].append(p_ent)
+            self.historial_["perdida_validacion"].append(p_val)
+            if hay_val:
+                if p_val < mejor - 1e-4:
+                    mejor, mejor_estado, sin_mejora = p_val, copy.deepcopy(self.red_.state_dict()), 0
+                    self.mejor_epoca_ = epoca
+                else:
+                    sin_mejora += 1
+                    if sin_mejora >= self.paciencia:
+                        break
+        if mejor_estado is not None:
+            self.red_.load_state_dict(mejor_estado)
+        else:
+            self.mejor_epoca_ = epoca
+        return self
+
+    def predict_proba(self, X):
+        import torch
+        self.red_.eval()
+        Xt = torch.tensor((X - self.media_) / self.de_, dtype=torch.float32)
+        salida = []
+        with torch.no_grad():
+            for i in range(0, len(Xt), 65536):
+                salida.append(torch.sigmoid(self.red_(Xt[i:i + 65536]).squeeze(1)).numpy())
+        p = np.concatenate(salida)
+        return np.column_stack([1 - p, p])
+
+
+def grafico_curvas_error(historiales, titulo, ruta=None):
+    """Pérdida de entrenamiento y de validación interna por época, una línea por pliegue."""
+    import matplotlib.pyplot as plt
+    fig, ejes = plt.subplots(1, len(historiales), figsize=(3.4 * len(historiales), 3), sharey=True)
+    for k, (ax, h) in enumerate(zip(np.atleast_1d(ejes), historiales)):
+        ax.plot(h["epoca"], h["perdida_entrenamiento"], label="entrenamiento")
+        ax.plot(h["epoca"], h["perdida_validacion"], label="validación interna")
+        mejor = int(np.nanargmin(h["perdida_validacion"])) + 1
+        ax.axvline(mejor, color="gray", ls=":", lw=1)
+        ax.set_title(f"Pliegue {k} (mejor época {mejor})", fontsize=9); ax.set_xlabel("época")
+    np.atleast_1d(ejes)[0].set_ylabel("pérdida (entropía cruzada)")
+    np.atleast_1d(ejes)[0].legend(fontsize=8)
+    fig.suptitle(titulo); plt.tight_layout()
+    if ruta is not None:
+        plt.savefig(ruta, dpi=120)
+    plt.show()
+
+
+# ---------------------------------------------------------------------------
+# Modelo final: entrenar el elegido en el cuaderno 10
+# ---------------------------------------------------------------------------
+RUTA_MODELO_FINAL = RUTA_RESULTADOS / "modelo_final"
+
+
+def crear_modelo(nombre, **params):
+    """Crea el modelo `nombre` con `params`, con la MISMA configuración de los cuadernos 03 a 09.
+    La usan el cuaderno 11 (modelo final), el 12 y la interfaz."""
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler, QuantileTransformer
     if nombre == "Regresión logística":
-        return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, **p))
+        from sklearn.linear_model import LogisticRegression
+        return make_pipeline(StandardScaler(), LogisticRegression(C=params["C"], max_iter=3000))
     if nombre == "Árbol de decisión":
-        return DecisionTreeClassifier(random_state=SEMILLA, **p)
+        from sklearn.tree import DecisionTreeClassifier
+        return DecisionTreeClassifier(max_depth=params["max_depth"], min_samples_leaf=20, random_state=SEMILLA)
     if nombre == "Random Forest":
-        return RandomForestClassifier(n_jobs=-1, random_state=SEMILLA, **p)
+        from sklearn.ensemble import RandomForestClassifier
+        return RandomForestClassifier(n_estimators=200, max_features=params["max_features"],
+                                      min_samples_leaf=params["min_samples_leaf"], n_jobs=-1, random_state=SEMILLA)
     if nombre == "Gradient Boosting":
         from xgboost import XGBClassifier
-        p.setdefault("max_depth", 0)              # árboles por número de hojas, como HistGradientBoosting
-        return XGBClassifier(tree_method="hist", grow_policy="lossguide", device="cpu",
-                             random_state=SEMILLA, **p)
-    if nombre == "k-NN":
-        return make_pipeline(StandardScaler(), KNeighborsClassifier(n_jobs=-1, **p))
+        return XGBClassifier(n_estimators=300, max_depth=params["max_depth"], learning_rate=params["learning_rate"],
+                             subsample=0.8, colsample_bytree=0.5, tree_method="hist", device="cpu",
+                             n_jobs=-1, random_state=SEMILLA)
     if nombre == "Naive Bayes":
-        return GaussianNB(**p)
+        from sklearn.naive_bayes import GaussianNB
+        nb = GaussianNB(var_smoothing=params["var_smoothing"])
+        if params["transformar"]:
+            return make_pipeline(QuantileTransformer(output_distribution="normal", subsample=200_000,
+                                                     random_state=SEMILLA), nb)
+        return nb
+    if nombre == "SVM":
+        from sklearn.kernel_approximation import Nystroem
+        from sklearn.svm import LinearSVC
+        return make_pipeline(StandardScaler(),
+                             Nystroem(kernel="rbf", gamma=params["gamma"], n_components=300, random_state=SEMILLA),
+                             LinearSVC(C=params["C"], dual=False, max_iter=5000))
+    if nombre == "MLP con dropout":
+        return MLPDropout(capas=tuple(params["capas"]), dropout=params["dropout"], max_epocas=100, paciencia=10)
     raise ValueError(f"Modelo desconocido: {nombre}")
 
 
-def muestra_entrenamiento(datos, lista_fotos, semilla):
-    """Hasta 3000 píxeles de iguana y 3000 de fondo (válidos) por foto. Con aumento de datos
-    ese cupo se reparte por igual entre la foto y sus 2 variantes (1000 + 1000 de cada una):
-    el modelo ve más variedad de luz y color con la misma cantidad de filas."""
+def muestra_final(datos, fotos, semilla=SEMILLA):
+    """Muestra para el modelo final: TODOS los píxeles de iguana de las fotos de desarrollo y
+    fondo al azar en la misma proporción iguana:fondo que tuvo la muestra de la validación cruzada.
+
+    No se usan todos los píxeles de fondo porque son ~24 millones de filas x 282 columnas (~27 GB):
+    no caben en memoria. Mantener la proporción hace que los puntajes del modelo final queden en la
+    misma escala que los de la validación cruzada, así el umbral elegido en el cuaderno 10 sigue valiendo."""
     g = np.random.default_rng(semilla)
+    n_ig_cv = sum(min(int((datos.mascaras[n] & datos.validos[n]).sum()), IGUANA_POR_FOTO) for n in fotos)
+    n_fo_cv = sum(min(int((~datos.mascaras[n] & datos.validos[n]).sum()), FONDO_POR_FOTO) for n in fotos)
+    razon = n_fo_cv / n_ig_cv                      # filas de fondo por cada fila de iguana en la CV
+    n_ig_total = sum(int((datos.mascaras[n] & datos.validos[n]).sum()) for n in fotos)
+    fondo_por_foto = int(round(n_ig_total * razon / len(fotos)))
     Xs, ys = [], []
-    for n in datos.con_variantes(lista_fotos):
-        partes = 1 + len(datos.variantes.get(n.split("_")[0], []))
+    for n in fotos:
         v, m = datos.validos[n], datos.mascaras[n]
         iguana = np.flatnonzero((m & v).ravel())
         fondo = np.flatnonzero((~m & v).ravel())
-        iguana = g.choice(iguana, min(len(iguana), MAX_IGUANA_POR_FOTO // partes), replace=False)
-        fondo = g.choice(fondo, min(len(fondo), FONDO_POR_FOTO // partes), replace=False)
-        planos = np.asarray(datos.X[n]).reshape(-1, len(NOMBRES))
+        fondo = g.choice(fondo, min(len(fondo), fondo_por_foto), replace=False)
+        planos = np.asarray(datos.X[n]).reshape(-1, len(datos.nombres))
         Xs.append(planos[np.concatenate([iguana, fondo])])
         ys.append(np.concatenate([np.ones(len(iguana)), np.zeros(len(fondo))]))
-    return np.vstack(Xs).astype(np.float32), np.concatenate(ys).astype(int)
-
-
-def entrenar(nombre, params, datos, lista_fotos, semilla):
-    if nombre == "GB mejorado":
-        p = dict(PARAMS_BASE[nombre] if params is None else params)
-        return SegmentadorMejorado(p).fit(datos, list(lista_fotos), semilla)
-    modelo = crear_modelo(nombre, params)
-    Xe, ye = muestra_entrenamiento(datos, lista_fotos, semilla)
-    if nombre == "k-NN":
-        idx = np.random.default_rng(semilla).choice(len(ye), min(len(ye), MUESTRA_KNN), replace=False)
-        Xe, ye = Xe[idx], ye[idx]
-    return modelo.fit(Xe, ye)
-
-
-def mapa_probabilidad(modelo, x, seleccion):
-    """Mapa (alto x ancho) con la probabilidad de iguana en los píxeles seleccionados (0 fuera)."""
-    if hasattr(modelo, "mapa"):                     # GB mejorado: necesita la foto completa
-        return modelo.mapa(x, seleccion)
-    mapa = np.zeros(seleccion.shape, np.float32)
-    if seleccion.any():
-        mapa[seleccion] = modelo.predict_proba(np.asarray(x)[seleccion].astype(np.float32))[:, 1]
-    return mapa
+    X = np.nan_to_num(np.vstack(Xs).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    info = {"razon_fondo_iguana_cv": razon, "fondo_por_foto": fondo_por_foto,
+            "filas_iguana": int(n_ig_total), "filas_fondo": int(len(X) - n_ig_total),
+            "filas_iguana_en_cv_por_pliegue_aprox": int(n_ig_cv * 4 / 5)}
+    return X, np.concatenate(ys).astype(int), info
 
 
 # ---------------------------------------------------------------------------
-# Gradient Boosting mejorado: mejoras 1 (muestreo), 2 (contexto) y 3 (entradas relativas)
-# ---------------------------------------------------------------------------
-NOMBRES_CONTEXTO = ["p", "p_suave2", "p_suave4", "p_suave8", "p_suave16",
-                    "p_max9", "p_max25", "p_menos_entorno", "p_relativa_max", "p_percentil"]
-
-
-def _contexto(p, sel):
-    """Mejora 2. Entradas de contexto a partir del mapa de probabilidad de la etapa 1:
-    la probabilidad del píxel, su promedio en el entorno a 4 escalas, el máximo cercano,
-    cuánto sobresale de su entorno y su posición dentro de la foto (relativa al máximo y percentil)."""
-    e = escala(p.shape)                        # los tamaños se definieron a 512 px de ancho
-    w = sel.astype(np.float32)
-    p = np.where(sel, p, 0).astype(np.float32)
-    capas = [p]
-    for s in (2, 4, 8, 16):                    # promedio ponderado que ignora los píxeles no válidos
-        capas.append(ndimage.gaussian_filter(p, s * e) / np.maximum(ndimage.gaussian_filter(w, s * e), 1e-6))
-    for t in (9, 25):
-        capas.append(ndimage.maximum_filter(p, 2 * round(t * e / 2) + 1))
-    capas.append(p - capas[4])
-    valores = p[sel]
-    capas.append(p / max(float(valores.max()), 1e-6) if valores.size else p)
-    percentil = np.zeros_like(p)
-    if valores.size:
-        orden = np.argsort(np.argsort(valores))
-        percentil[sel] = orden / max(len(valores) - 1, 1)
-    capas.append(percentil)
-    return np.stack(capas, axis=-1)
-
-
-def _indices_muestra(mascara_v, g, n_iguana, n_fondo):
-    """Índices (sobre los píxeles válidos) de hasta n_iguana de iguana y n_fondo de fondo, al azar."""
-    iguana, fondo = np.flatnonzero(mascara_v), np.flatnonzero(~mascara_v)
-    return np.concatenate([g.choice(iguana, min(len(iguana), n_iguana), replace=False),
-                           g.choice(fondo, min(len(fondo), n_fondo), replace=False)])
-
-
-def _indices_dificiles(mascara, valido, p, n):
-    """Mejora 1b. Los n píxeles de fondo que el modelo más confunde con iguana (mayor probabilidad),
-    sin contar un margen alrededor de la iguana (3 px a 512 de ancho), donde la máscara humana es imprecisa."""
-    mascara_v = mascara[valido]
-    lejos = ~ndimage.binary_dilation(mascara, iterations=max(1, round(3 * escala(mascara.shape))))[valido]
-    candidatos = np.flatnonzero(~mascara_v & lejos)
-    return candidatos[np.argsort(p[valido][candidatos])[::-1][:n]]
-
-
-class SegmentadorMejorado:
-    """Gradient Boosting (XGBoost) con tres mejoras contra los falsos positivos.
-
-    1. Muestreo: el fondo se muestrea en proporción más realista (3000 iguana : 15000 fondo por foto)
-       y se agregan "negativos difíciles": los 5000 píxeles de fondo por foto que un primer modelo
-       confunde con iguana (medidos fuera de muestra, con una validación interna por lugares).
-    2. Contexto (auto-context, apilamiento en dos etapas): la etapa 1 da un mapa de probabilidad;
-       la etapa 2 recibe las entradas del píxel más 10 entradas de ese mapa en el entorno
-       (promedios a varias escalas, máximo cercano, percentil en la foto). Así aprende que la iguana
-       es una mancha compacta y que un píxel suelto parecido a iguana entre hojas no lo es.
-       Para entrenar la etapa 2 se usan mapas fuera de muestra (si no, la etapa 1 sería demasiado
-       confiada en sus propias fotos de entrenamiento).
-    3. Entradas relativas a la foto: a las 45 entradas se suman las mismas 45 estandarizadas con la
-       media y la desviación de su propia foto (corrige diferencias de luz entre fotos).
-    """
-
-    def __init__(self, params):
-        self.params = params
-        self.etapa1 = None
-        self.etapa2 = None
-
-    def _gb(self):
-        return crear_modelo("Gradient Boosting", self.params["gb"])
-
-    def _filas(self, x, valido, p_contexto=None):
-        """Matriz (píxeles válidos x entradas) de una foto."""
-        filas = np.asarray(x)[valido].astype(np.float32)
-        if self.params["relativas"]:
-            media, desv = filas.mean(axis=0), filas.std(axis=0) + 1e-6
-            filas = np.hstack([filas, (filas - media) / desv])
-        if p_contexto is not None:
-            filas = np.hstack([filas, _contexto(p_contexto, valido)[valido]])
-        return filas
-
-    def _mapa_etapa(self, modelo, x, valido, p_contexto=None):
-        mapa = np.zeros(valido.shape, np.float32)
-        if valido.any():
-            mapa[valido] = modelo.predict_proba(self._filas(x, valido, p_contexto))[:, 1]
-        return mapa
-
-    def _entrenar_en(self, datos, fotos, indices, contextos=None):
-        Xs, ys = [], []
-        for n in fotos:
-            v = datos.validos[n]
-            filas = self._filas(datos.X[n], v, None if contextos is None else contextos[n])
-            Xs.append(filas[indices[n]])
-            ys.append(datos.mascaras[n][v][indices[n]])
-        return self._gb().fit(np.vstack(Xs), np.concatenate(ys).astype(int))
-
-    def fit(self, datos, fotos, semilla):
-        """fotos: las originales de entrenamiento. Sus variantes aumentadas (datos.variantes) se
-        suman a las muestras al azar, repartiendo el cupo de cada foto entre ella y sus variantes."""
-        from sklearn.model_selection import GroupKFold
-        P = self.params
-        g = np.random.default_rng(semilla)
-
-        def muestra(c, partes):
-            return _indices_muestra(datos.mascaras[c][datos.validos[c]], g,
-                                    MAX_IGUANA_POR_FOTO // partes, P["fondo_por_foto"] // partes)
-
-        base, completa = {}, {}
-        for n in fotos:
-            claves = [n] + datos.variantes.get(n, [])
-            for c in claves:
-                base[c] = muestra(c, len(claves))          # cupo repartido entre foto y variantes
-            completa[n] = muestra(n, 1)                     # cupo entero (etapa 2 con contexto)
-
-        # Mapas fuera de muestra de las fotos de entrenamiento (validación interna por lugares;
-        # una foto y sus variantes siempre quedan del mismo lado). Solo de las fotos originales.
-        lugares = datos.tabla.loc[fotos, "escena"].to_numpy()
-        fuera = {}
-        for ent, val in GroupKFold(n_splits=3).split(fotos, groups=lugares):
-            m = self._entrenar_en(datos, datos.con_variantes([fotos[i] for i in ent]), base)
-            for i in val:
-                n = fotos[i]
-                fuera[n] = self._mapa_etapa(m, datos.X[n], datos.validos[n])
-
-        # Mejora 1b: negativos difíciles según los mapas fuera de muestra
-        dificiles = {n: _indices_dificiles(datos.mascaras[n], datos.validos[n], fuera[n],
-                                           P["negativos_dificiles"]) for n in fotos}
-
-        if P["contexto"]:
-            # Etapa 1 (da el mapa de contexto) con fotos y variantes. La etapa 2 necesita el mapa
-            # fuera de muestra de cada foto, que solo existe para las originales.
-            self.etapa1 = self._entrenar_en(datos, datos.con_variantes(fotos), base)
-            indices = {n: np.unique(np.concatenate([completa[n], dificiles[n]])) for n in fotos}
-            self.etapa2 = self._entrenar_en(datos, fotos, indices, contextos=fuera)
-        else:
-            indices = dict(base)
-            for n in fotos:
-                indices[n] = np.unique(np.concatenate([base[n], dificiles[n]]))
-            self.etapa2 = self._entrenar_en(datos, datos.con_variantes(fotos), indices)
-        return self
-
-    def mapa(self, x, seleccion):
-        contexto = self._mapa_etapa(self.etapa1, x, seleccion) if self.etapa1 is not None else None
-        return self._mapa_etapa(self.etapa2, x, seleccion, contexto)
-
-
-# ---------------------------------------------------------------------------
-# Limpieza de la máscara (post-procesamiento)
-# ---------------------------------------------------------------------------
-EST = disk(2)
-AREAS_LIMPIEZA = [0, 50, 200, 500, 1000, "mayor"]      # "mayor" = solo la mancha más grande
-UMBRALES_LIMPIEZA = np.round(np.arange(0.05, 0.96, 0.05), 2)
-
-
-def _morfologia(pred):
-    """Apertura y cierre (disco de radio 2 px a 512 de ancho) y relleno de huecos."""
-    e = escala(pred.shape)
-    est = disk(max(1, round(2 * e))) if e != 1 else EST
-    pred = ndimage.binary_opening(pred, est)
-    pred = ndimage.binary_closing(pred, est)
-    return ndimage.binary_fill_holes(pred)
-
-
-def _filtrar_manchas(pred, etiquetas, tamanos, area_min):
-    """Quita las manchas pequeñas. area_min está en píxeles a 512 de ancho: se escala a la foto."""
-    if len(tamanos) == 0 or area_min == 0:
-        return pred
-    if area_min == "mayor":
-        return etiquetas == (1 + tamanos.argmax())
-    e = escala(pred.shape)
-    return np.isin(etiquetas, 1 + np.flatnonzero(tamanos >= area_min * e * e))
-
-
-def limpiar(pred, valido, area_min):
-    pred = _morfologia(pred)
-    etiquetas, k = ndimage.label(pred)
-    tamanos = ndimage.sum(pred, etiquetas, range(1, k + 1)) if k > 0 else np.array([])
-    return _filtrar_manchas(pred, etiquetas, tamanos, area_min) & valido
-
-
-def segmentar(mapa, valido, umbral, limpieza=None):
-    """Mapa de probabilidad -> máscara binaria (con limpieza si se pide)."""
-    if limpieza:
-        return limpiar(mapa >= limpieza["umbral"], valido, limpieza["area_min"])
-    return (mapa >= umbral) & valido
-
-
-def zonas_candidatas(mapa, valido, limpieza, k=3, area_min=0.001):
-    """Las k manchas más grandes tras la misma limpieza del modelo (sin quedarse solo con la mayor).
-    Devuelve una lista de máscaras ordenadas de mayor a menor; se descartan las de menos del 0.1 % de la foto.
-    La zona 1 es exactamente la máscara que da el modelo; las zonas 2 y 3 son las que la limpieza descarta."""
-    pred = _morfologia(mapa >= limpieza["umbral"])
-    etiquetas, n = ndimage.label(pred)
-    if n == 0:
-        return []
-    tamanos = ndimage.sum(pred, etiquetas, range(1, n + 1))     # igual que limpiar: la zona 1 es su máscara
-    orden = np.argsort(-tamanos)[:k]
-    return [(etiquetas == i + 1) & valido for i in orden if tamanos[i] >= area_min * valido.sum()]
-
-
-# ---------------------------------------------------------------------------
-# Inferencia sobre una foto nueva (sin máscara de referencia)
-# ---------------------------------------------------------------------------
-def a_tamano_original(arr, tamano):
-    """Lleva una máscara (bool, vecino más cercano) o un mapa de puntajes (float, bilineal)
-    de la resolución de trabajo al tamaño (ancho, alto) de la foto original."""
-    if arr.dtype == bool:
-        return np.array(Image.fromarray(arr.astype(np.uint8) * 255).resize(tamano, Image.NEAREST)) > 127
-    return np.array(Image.fromarray(arr.astype(np.float32)).resize(tamano, Image.BILINEAR))
-
-
-def inferir_reducida(img, modelo, config):
-    """Los pasos de la predicción a la resolución de trabajo (512x384): máscara de validez,
-    45 entradas, puntaje de cada píxel, umbral y limpieza. Devuelve (mascara, puntajes, valido)."""
-    rgb, valido = preparar_imagen(img.convert("RGB"))
-    puntajes = mapa_probabilidad(modelo, entradas(rgb), valido)
-    return segmentar(puntajes, valido, config["umbral"], config.get("limpieza")), puntajes, valido
-
-
-def inferir(img, modelo, config):
-    """Inferencia para una foto nueva: recibe solo la foto RGB (imagen PIL), el modelo guardado en la
-    fase B (modelo_final.joblib) y config_final.json. No usa ninguna máscara de referencia.
-    Devuelve (mascara, puntajes) del tamaño original de la foto: mascara bool (True = posible iguana)
-    y puntajes float32 en [0, 1] (0 en los bordes negros excluidos). La máscara de referencia solo se
-    usa después, para evaluar (iou, dice)."""
-    mascara, puntajes, _ = inferir_reducida(img, modelo, config)
-    return a_tamano_original(mascara, img.size), a_tamano_original(puntajes, img.size)
-
-
-# ---------------------------------------------------------------------------
-# Registro de experimentos
+# Utilidades
 # ---------------------------------------------------------------------------
 def _json(obj):
     if isinstance(obj, (np.integer,)):
         return int(obj)
     if isinstance(obj, (np.floating,)):
         return float(obj)
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
+    if isinstance(obj, (np.ndarray, tuple)):
+        return list(obj)
+    if isinstance(obj, Path):
+        return str(obj)
     return str(obj)
 
 
 def guardar_json(ruta, datos):
     Path(ruta).parent.mkdir(parents=True, exist_ok=True)
-    Path(ruta).write_text(json.dumps(datos, ensure_ascii=False, indent=2, default=_json), encoding="utf-8")
+    Path(ruta).write_text(json.dumps(datos, indent=2, ensure_ascii=False, default=_json), encoding="utf-8")
 
 
 def leer_json(ruta):
@@ -764,387 +733,16 @@ def leer_json(ruta):
 
 
 def guardar_entorno():
-    """BIOS_resultados/entorno.txt: versión de Python y pip freeze."""
-    RUTA_RESULTADOS.mkdir(exist_ok=True)
-    freeze = subprocess.run([sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True).stdout
-    texto = (f"# Fecha: {datetime.now():%Y-%m-%d %H:%M}\n# Python {sys.version}\n"
-             f"# {platform.platform()}\n# Ejecutable: {sys.executable}\n\n{freeze}")
-    (RUTA_RESULTADOS / "entorno.txt").write_text(texto, encoding="utf-8")
-    print(f"Versiones guardadas en {RUTA_RESULTADOS / 'entorno.txt'}")
-
-
-def registrar_experimento(fila):
-    """Agrega (o reemplaza, si ya existe con ese nombre) una fila en resultados_experimentos.csv."""
-    RUTA_RESULTADOS.mkdir(exist_ok=True)
-    nueva = pd.DataFrame([fila])
-    if CSV_EXPERIMENTOS.exists():
-        viejo = pd.read_csv(CSV_EXPERIMENTOS)
-        viejo = viejo[viejo["experimento"] != fila["experimento"]]
-        nueva = pd.concat([viejo, nueva], ignore_index=True)
-    # Si el CSV está abierto en Excel, Windows no deja escribirlo: se reintenta durante 5 minutos
-    for intento in range(60):
+    """Versiones de Python y librerías en BIOS_resultados/entorno.txt."""
+    from importlib.metadata import version, PackageNotFoundError
+    libs = ["numpy", "pandas", "scipy", "scikit-learn", "scikit-image", "xgboost", "pyradiomics",
+            "SimpleITK", "PyWavelets", "torch", "matplotlib", "pillow", "joblib"]
+    lineas = [f"python {platform.python_version()}", f"sistema {platform.platform()}"]
+    for lib in libs:
         try:
-            nueva.to_csv(CSV_EXPERIMENTOS, index=False)
-            return
-        except PermissionError:
-            if intento == 0:
-                print(f"{CSV_EXPERIMENTOS.name} está abierto en otro programa (¿Excel?): ciérralo para continuar.")
-            time.sleep(5)
-    raise PermissionError(f"No se pudo escribir {CSV_EXPERIMENTOS}: ciérralo en Excel y vuelve a ejecutar.")
-
-
-def tabla_experimentos():
-    return pd.read_csv(CSV_EXPERIMENTOS) if CSV_EXPERIMENTOS.exists() else pd.DataFrame()
-
-
-def _fila(nombre_exp, modelo, params, umbral, ious, dices, t_ent, t_pred, descripcion, limpieza=None):
-    fila = {"experimento": nombre_exp, "fecha": f"{datetime.now():%Y-%m-%d %H:%M}", "semilla": SEMILLA,
-            "modelo": modelo, "params": json.dumps(params, ensure_ascii=False, default=_json),
-            "umbral": umbral,
-            "limpieza": json.dumps(limpieza, ensure_ascii=False) if limpieza else "",
-            "iou_media": float(np.mean(ious)), "iou_desv": float(np.std(ious)),
-            "dice_media": float(np.mean(dices)), "dice_desv": float(np.std(dices))}
-    fila.update({f"iou_pliegue_{k}": float(v) for k, v in enumerate(ious)})
-    fila.update({f"dice_pliegue_{k}": float(v) for k, v in enumerate(dices)})
-    fila.update({"entrenar_s": t_ent, "predecir_s": t_pred, "descripcion": descripcion})
-    return fila
-
-
-def _ya_existe(nombre_exp):
-    t = tabla_experimentos()
-    return (not t.empty and nombre_exp in set(t["experimento"])
-            and (RUTA_SELECCION / nombre_exp / "config.json").exists())
-
-
-def _curvas(carpeta, titulo, x, ious_pliegue, dices_pliegue, elegido, etiqueta_x):
-    fig, ejes = plt.subplots(1, 2, figsize=(12, 4))
-    for eje, curvas, nombre in [(ejes[0], ious_pliegue, "IoU"), (ejes[1], dices_pliegue, "Dice")]:
-        for k, c in enumerate(curvas):
-            eje.plot(x, c, lw=1, alpha=0.5, label=f"pliegue {k}")
-        eje.plot(x, np.mean(curvas, axis=0), lw=2.5, color="black", label="media")
-        eje.axvline(elegido, color="red", ls="--", label=f"elegido = {elegido:.2f}")
-        eje.set_xlabel(etiqueta_x); eje.set_ylabel(f"{nombre} medio por foto"); eje.grid(alpha=0.3)
-    ejes[0].legend(fontsize=8)
-    fig.suptitle(titulo)
-    fig.tight_layout()
-    fig.savefig(carpeta / "curvas.png", dpi=110)
-    plt.close(fig)
-
-
-def ejecutar_experimento(nombre_exp, modelo, params, datos, pliegues, descripcion="", repetir=False):
-    """Validación cruzada agrupada de un modelo con unos hiperparámetros.
-
-    Guarda en BIOS_resultados/seleccion/<nombre_exp>/: config.json, metricas_por_imagen.csv,
-    curvas.png y mapas_val.npz (probabilidades de validación, para elegir la limpieza),
-    y agrega una fila a resultados_experimentos.csv. Si el experimento ya existe se lee
-    de disco en vez de repetirlo (a menos que repetir=True)."""
-    carpeta = RUTA_SELECCION / nombre_exp
-    if not repetir and _ya_existe(nombre_exp):
-        print(f"[{nombre_exp}] ya ejecutado: se lee de {carpeta}")
-        return leer_json(carpeta / "config.json")
-
-    carpeta.mkdir(parents=True, exist_ok=True)
-    params = dict(PARAMS_BASE[modelo] if params is None else params)
-    knn = modelo == "k-NN"
-    conteos_pliegue, mapas = [], {}
-    t_ent = t_pred = 0.0
-    for i, (ent, val) in enumerate(pliegues):
-        t0 = time.time()
-        m = entrenar(modelo, params, datos, ent, SEMILLA + i)
-        t_ent += time.time() - t0
-        t0 = time.time()
-        cont = {}
-        for n in val:
-            sel = datos.validos[n] & rejilla(datos.validos[n].shape) if knn else datos.validos[n]
-            mapa = mapa_probabilidad(m, datos.X[n], sel)
-            cont[n] = conteos(mapa[sel], datos.mascaras[n][sel], BORDES_PROB)
-            if not knn:
-                mapas[n] = np.round(mapa * 255).astype(np.uint8)
-        t_pred += time.time() - t0
-        conteos_pliegue.append(cont)
-        print(f"[{nombre_exp}] pliegue {i}: listo ({time.time() - t0:.0f} s prediciendo)")
-
-    # Umbral: el que da el mejor IoU medio, promediando las 5 rondas
-    curvas = {n: iou_dice_por_umbral(*c) for cont in conteos_pliegue for n, c in cont.items()}
-    iou_p = np.array([np.mean([curvas[n][0] for n in cont], axis=0) for cont in conteos_pliegue])
-    dice_p = np.array([np.mean([curvas[n][1] for n in cont], axis=0) for cont in conteos_pliegue])
-    k = int(iou_p.mean(axis=0).argmax())
-    umbral = float(BORDES_PROB[k])
-
-    por_imagen = pd.DataFrame([{"foto": n, "lugar": datos.tabla.loc[n, "escena"],
-                                "fold": int(datos.tabla.loc[n, "fold"]),
-                                "iou": curvas[n][0][k], "dice": curvas[n][1][k]}
-                               for cont in conteos_pliegue for n in cont])
-    por_imagen.to_csv(carpeta / "metricas_por_imagen.csv", index=False)
-    if mapas:
-        np.savez_compressed(carpeta / "mapas_val.npz", **mapas)
-    _curvas(carpeta, f"{nombre_exp} ({modelo})", BORDES_PROB[:-1], iou_p, dice_p, umbral, "umbral de probabilidad")
-
-    fila = _fila(nombre_exp, modelo, params, umbral, iou_p[:, k], dice_p[:, k],
-                 t_ent / len(pliegues), t_pred / len(pliegues), descripcion)
-    registrar_experimento(fila)
-    config = {"experimento": nombre_exp, "tipo": "modelo", "modelo": modelo, "params": params,
-              "umbral": umbral, "semilla": SEMILLA, "descripcion": descripcion,
-              "muestreo": {"max_iguana_por_foto": MAX_IGUANA_POR_FOTO, "fondo_por_foto": FONDO_POR_FOTO,
-                           "muestra_knn": MUESTRA_KNN if knn else None},
-              "evaluacion": "rejilla de unos 256x192 puntos por foto" if knn else "todos los píxeles válidos",
-              "resolucion": RESOLUCION, "aumentos": AUMENTOS, "filtros_escalados": ESCALAR_FILTROS, "entradas": NOMBRES,
-              "pliegues": {int(datos.tabla.loc[v[0], "fold"]): v for _, v in pliegues},
-              "iou_media": fila["iou_media"], "iou_desv": fila["iou_desv"],
-              "dice_media": fila["dice_media"], "dice_desv": fila["dice_desv"],
-              "iou_pliegues": list(iou_p[:, k]), "dice_pliegues": list(dice_p[:, k])}
-    guardar_json(carpeta / "config.json", config)
-    print(f"[{nombre_exp}] IoU {fila['iou_media']:.3f} ± {fila['iou_desv']:.3f} | "
-          f"Dice {fila['dice_media']:.3f} ± {fila['dice_desv']:.3f} | umbral {umbral:.2f}")
-    return config
-
-
-# ---------------------------------------------------------------------------
-# Referencias: regla de color y "marcar todo"
-# ---------------------------------------------------------------------------
-RANGOS_COLOR = {"R": (0, 1), "G": (0, 1), "B": (0, 1), "H": (0, 1), "S": (0, 1), "V": (0, 1),
-                "L": (0, 100), "a": (-128, 128), "b": (-128, 128)}
-N_CAJAS_COLOR = 64
-
-
-def aplicar_regla(x, valido, regla):
-    valor = np.asarray(x[..., NOMBRES.index(regla["canal"])], dtype=np.float32)
-    pred = valor >= regla["umbral"] if regla["sentido"] == "mayor" else valor < regla["umbral"]
-    return pred & valido
-
-
-def ejecutar_regla_color(datos, pliegues, nombre_exp="regla_color", repetir=False):
-    """'Si un solo canal de color pasa cierto valor, es iguana': 9 canales x 2 sentidos x 64 valores."""
-    carpeta = RUTA_SELECCION / nombre_exp
-    if not repetir and _ya_existe(nombre_exp):
-        print(f"[{nombre_exp}] ya ejecutado: se lee de {carpeta}")
-        return leer_json(carpeta / "config.json")
-    carpeta.mkdir(parents=True, exist_ok=True)
-    fotos_dev = [n for _, val in pliegues for n in val]
-    cont = {}
-    for n in fotos_dev:
-        v = datos.validos[n]
-        for j, canal in enumerate(NOMBRES[:9]):
-            bordes = np.linspace(*RANGOS_COLOR[canal], N_CAJAS_COLOR + 1)
-            cont[(n, canal)] = conteos(np.asarray(datos.X[n][..., j], np.float32)[v], datos.mascaras[n][v], bordes)
-
-    mejor = None
-    for canal in NOMBRES[:9]:
-        for sentido in ("mayor", "menor"):
-            curvas = {n: iou_dice_por_umbral(*cont[(n, canal)], sentido) for n in fotos_dev}
-            iou_p = np.array([np.mean([curvas[n][0] for n in val], axis=0) for _, val in pliegues])
-            k = int(iou_p.mean(axis=0).argmax())
-            if mejor is None or iou_p.mean(axis=0)[k] > mejor["valor"]:
-                dice_p = np.array([np.mean([curvas[n][1] for n in val], axis=0) for _, val in pliegues])
-                mejor = {"canal": canal, "sentido": sentido, "k": k, "valor": iou_p.mean(axis=0)[k],
-                         "iou_p": iou_p, "dice_p": dice_p, "curvas": curvas}
-    bordes = np.linspace(*RANGOS_COLOR[mejor["canal"]], N_CAJAS_COLOR + 1)
-    k = mejor["k"]
-    regla = {"canal": mejor["canal"], "sentido": mejor["sentido"], "umbral": float(bordes[k])}
-
-    por_imagen = pd.DataFrame([{"foto": n, "lugar": datos.tabla.loc[n, "escena"],
-                                "fold": int(datos.tabla.loc[n, "fold"]),
-                                "iou": mejor["curvas"][n][0][k], "dice": mejor["curvas"][n][1][k]}
-                               for n in fotos_dev])
-    por_imagen.to_csv(carpeta / "metricas_por_imagen.csv", index=False)
-    _curvas(carpeta, f"Regla de color: iguana si {regla['canal']} "
-                     f"{'>=' if regla['sentido'] == 'mayor' else '<'} umbral",
-            bordes[:-1], mejor["iou_p"], mejor["dice_p"], regla["umbral"], f"valor de {regla['canal']}")
-    fila = _fila(nombre_exp, "Regla de color", regla, regla["umbral"],
-                 mejor["iou_p"][:, k], mejor["dice_p"][:, k], 0.0, 0.0, "referencia sin ML")
-    registrar_experimento(fila)
-    config = {"experimento": nombre_exp, "tipo": "regla_color", "regla": regla,
-              "iou_media": fila["iou_media"], "iou_desv": fila["iou_desv"],
-              "dice_media": fila["dice_media"], "dice_desv": fila["dice_desv"],
-              "iou_pliegues": list(mejor["iou_p"][:, k]), "dice_pliegues": list(mejor["dice_p"][:, k])}
-    guardar_json(carpeta / "config.json", config)
-    signo = ">=" if regla["sentido"] == "mayor" else "<"
-    print(f"Regla elegida: iguana si {regla['canal']} {signo} {regla['umbral']:.3f} "
-          f"(IoU {fila['iou_media']:.3f} ± {fila['iou_desv']:.3f})")
-    return config
-
-
-def ejecutar_marcar_todo(datos, pliegues, nombre_exp="marcar_todo"):
-    """Piso trivial: toda la foto es iguana. Un modelo que no lo supera no aprendió nada."""
-    ious, dices = [], []
-    for _, val in pliegues:
-        ious.append(np.mean([datos.mascaras[n][datos.validos[n]].mean() for n in val]))
-        dices.append(np.mean([dice(datos.validos[n], datos.mascaras[n] & datos.validos[n]) for n in val]))
-    registrar_experimento(_fila(nombre_exp, "Marcar todo", {}, np.nan, ious, dices, 0.0, 0.0, "referencia trivial"))
-    print(f"Marcar todo: IoU {np.mean(ious):.3f} ± {np.std(ious):.3f}")
-    return {"iou_media": float(np.mean(ious)), "iou_desv": float(np.std(ious))}
-
-
-# ---------------------------------------------------------------------------
-# Búsqueda de la limpieza sobre los mapas de validación de un experimento
-# ---------------------------------------------------------------------------
-def buscar_limpieza(nombre_exp, datos, pliegues, repetir=False):
-    nombre_l = f"{nombre_exp}+limpieza"
-    carpeta = RUTA_SELECCION / nombre_l
-    if not repetir and _ya_existe(nombre_l):
-        print(f"[{nombre_l}] ya ejecutado: se lee de {carpeta}")
-        return leer_json(carpeta / "config.json")
-    base = leer_json(RUTA_SELECCION / nombre_exp / "config.json")
-    ruta_mapas = RUTA_SELECCION / nombre_exp / "mapas_val.npz"
-    if not ruta_mapas.exists():
-        print(f"{nombre_exp} no tiene mapas completos (k-NN se evalúa en rejilla): no se busca limpieza.")
-        return None
-    carpeta.mkdir(parents=True, exist_ok=True)
-    mapas = np.load(ruta_mapas)
-    mapas = {n: mapas[n].astype(np.float32) / 255 for n in mapas.files}
-
-    filas, detalle = [], {}
-    t0 = time.time()
-    for u in UMBRALES_LIMPIEZA:
-        # La morfología depende solo del umbral: se hace una vez por foto y se prueban las áreas
-        metr = {a: {} for a in AREAS_LIMPIEZA}
-        for _, val in pliegues:
-            for n in val:
-                v, m = datos.validos[n], datos.mascaras[n][datos.validos[n]]
-                pred = _morfologia(mapas[n] >= u)
-                etiquetas, k = ndimage.label(pred)
-                tamanos = ndimage.sum(pred, etiquetas, range(1, k + 1)) if k > 0 else np.array([])
-                for a in AREAS_LIMPIEZA:
-                    p = _filtrar_manchas(pred, etiquetas, tamanos, a)[v]
-                    metr[a][n] = (iou(p, m), dice(p, m))
-        for a in AREAS_LIMPIEZA:
-            ious = [np.mean([metr[a][n][0] for n in val]) for _, val in pliegues]
-            dices = [np.mean([metr[a][n][1] for n in val]) for _, val in pliegues]
-            filas.append({"umbral": float(u), "area_min": str(a), "iou_media": np.mean(ious),
-                          "iou_desv": np.std(ious), "dice_media": np.mean(dices)})
-            detalle[(float(u), str(a))] = (ious, dices, metr[a])
-    tabla = pd.DataFrame(filas).sort_values("iou_media", ascending=False)
-    tabla.to_csv(carpeta / "busqueda_limpieza.csv", index=False)
-    mejor = tabla.iloc[0]
-    area = "mayor" if mejor["area_min"] == "mayor" else int(mejor["area_min"])
-    limpieza = {"umbral": float(mejor["umbral"]), "area_min": area}
-    ious, dices, metr = detalle[(float(mejor["umbral"]), str(mejor["area_min"]))]
-
-    pd.DataFrame([{"foto": n, "lugar": datos.tabla.loc[n, "escena"], "fold": int(datos.tabla.loc[n, "fold"]),
-                   "iou": metr[n][0], "dice": metr[n][1]} for _, val in pliegues for n in val]
-                 ).to_csv(carpeta / "metricas_por_imagen.csv", index=False)
-
-    piv = tabla.pivot(index="umbral", columns="area_min", values="iou_media")[[str(a) for a in AREAS_LIMPIEZA]]
-    fig, eje = plt.subplots(figsize=(7, 5))
-    im = eje.imshow(piv.values, aspect="auto", cmap="viridis")
-    eje.set_xticks(range(len(piv.columns)), piv.columns); eje.set_yticks(range(len(piv.index)), piv.index)
-    eje.set_xlabel("área mínima (px a 512 de ancho)"); eje.set_ylabel("umbral"); fig.colorbar(im, label="IoU medio")
-    eje.set_title(f"Limpieza de {nombre_exp}")
-    fig.tight_layout(); fig.savefig(carpeta / "curvas.png", dpi=110); plt.close(fig)
-
-    fila = _fila(nombre_l, base["modelo"], base["params"], limpieza["umbral"], ious, dices,
-                 0.0, (time.time() - t0) / len(pliegues), f"limpieza sobre {nombre_exp}", limpieza)
-    registrar_experimento(fila)
-    config = dict(base, experimento=nombre_l, tipo="modelo+limpieza", limpieza=limpieza,
-                  experimento_base=nombre_exp, iou_media=fila["iou_media"], iou_desv=fila["iou_desv"],
-                  dice_media=fila["dice_media"], dice_desv=fila["dice_desv"],
-                  iou_pliegues=list(ious), dice_pliegues=list(dices))
-    guardar_json(carpeta / "config.json", config)
-    print(f"[{nombre_l}] IoU {fila['iou_media']:.3f} ± {fila['iou_desv']:.3f} "
-          f"(umbral {limpieza['umbral']}, area_min {limpieza['area_min']}) | "
-          f"sin limpieza: {base['iou_media']:.3f} ± {base['iou_desv']:.3f}")
-    return config
-
-
-# ---------------------------------------------------------------------------
-# Figuras
-# ---------------------------------------------------------------------------
-def superponer(rgb, pred=None, verdad=None, alpha=0.5):
-    """Foto con la predicción en rojo y la máscara humana en contorno verde."""
-    salida = rgb.astype(np.float32).copy()
-    if pred is not None:
-        salida[pred] = (1 - alpha) * salida[pred] + alpha * np.array([255, 0, 0])
-    if verdad is not None:
-        borde = verdad & ~ndimage.binary_erosion(verdad, iterations=2)
-        salida[borde] = [0, 255, 0]
-    return salida.astype(np.uint8)
-
-
-# ---------------------------------------------------------------------------
-# Datalake: huellas, catálogo y fotos subidas
-# ---------------------------------------------------------------------------
-# Zonas:
-#   crudo     -> caché de kagglehub (dataset v3, no se modifica)
-#   curado    -> BIOS_por_escenas/ (imágenes por partición + particion_escenas.csv + catalogo.csv)
-#   derivado  -> caracteristicas/ y BIOS_resultados/
-#   subidas   -> BIOS_subidas/ (fotos nuevas de la interfaz, su máscara y registro_subidas.csv)
-def md5(contenido: bytes) -> str:
-    """Huella exacta del archivo: dos archivos con el mismo md5 son la misma foto byte a byte."""
-    return hashlib.md5(contenido).hexdigest()
-
-
-def huella_visual(img, lado=16) -> str:
-    """Huella de 256 bits (hex): la foto en gris a 16x16, cada bit = píxel más claro que la media.
-    Fotos casi iguales (recomprimidas, redimensionadas) difieren en pocos bits."""
-    g = np.asarray(img.convert("L").resize((lado, lado), Image.BOX), dtype=float)
-    bits = (g > g.mean()).ravel()
-    return np.packbits(bits).tobytes().hex()
-
-
-def distancia_huellas(a: str, b: str) -> int:
-    """Número de bits distintos entre dos huellas visuales (0 = idénticas)."""
-    return bin(int(a, 16) ^ int(b, 16)).count("1")
-
-
-def cargar_catalogo():
-    """Catálogo del dataset (cuaderno 01): una fila por foto con lugar, partición y huellas.
-    None si no existe."""
-    if not CATALOGO.exists():
-        return None
-    return pd.read_csv(CATALOGO, dtype={"numero": str, "md5": str, "huella": str})
-
-
-def buscar_en_catalogo(contenido: bytes, catalogo):
-    """¿La foto ya está en el dataset? Devuelve la foto más parecida del catálogo con
-    tipo 'exacta' (mismo md5), 'casi igual' (<= DIST_CASI_IGUAL bits) o 'nueva'."""
-    huella = huella_visual(Image.open(io.BytesIO(contenido)))
-    resultado = {"md5": md5(contenido), "huella": huella, "tipo": "nueva"}
-    if catalogo is None or catalogo.empty:
-        return resultado
-    distancias = catalogo["huella"].map(lambda h: distancia_huellas(h, huella))
-    k = distancias.idxmin()
-    fila = catalogo.loc[k]
-    resultado.update(foto_parecida=fila["numero"], lugar=fila["lugar"], particion=fila["particion"],
-                     distancia=int(distancias[k]))
-    if (catalogo["md5"] == resultado["md5"]).any():
-        fila = catalogo[catalogo["md5"] == resultado["md5"]].iloc[0]
-        resultado.update(tipo="exacta", foto_parecida=fila["numero"], lugar=fila["lugar"],
-                         particion=fila["particion"], distancia=0)
-    elif resultado["distancia"] <= DIST_CASI_IGUAL:
-        resultado["tipo"] = "casi igual"
-    return resultado
-
-
-def cargar_subidas():
-    if not REGISTRO_SUBIDAS.exists():
-        return pd.DataFrame()
-    return pd.read_csv(REGISTRO_SUBIDAS, dtype={"md5": str, "foto_parecida": str})
-
-
-def guardar_subida(contenido: bytes, nombre_archivo: str, pred, busqueda: dict, ajustes: dict):
-    """Guarda una foto subida en BIOS_subidas/ con su máscara predicha y una fila en el registro.
-    La foto se identifica por su md5: si se vuelve a subir, no se duplica, se actualiza su fila.
-    Las subidas no entran al entrenamiento ni a la prueba; para usarlas hay que anotar la
-    máscara a mano y asignarles un lugar (ver README, sección Datalake)."""
-    clave = busqueda["md5"]
-    formato = (Image.open(io.BytesIO(contenido)).format or "png").lower()
-    extension = {"jpeg": "jpg"}.get(formato, formato)
-    (RUTA_SUBIDAS / "Imgs").mkdir(parents=True, exist_ok=True)
-    (RUTA_SUBIDAS / "Pred").mkdir(parents=True, exist_ok=True)
-    (RUTA_SUBIDAS / "Imgs" / f"{clave}.{extension}").write_bytes(contenido)
-    Image.fromarray((pred * 255).astype(np.uint8)).save(RUTA_SUBIDAS / "Pred" / f"{clave}.png")
-
-    fila = {"md5": clave, "fecha": datetime.now().isoformat(timespec="seconds"),
-            "archivo_original": nombre_archivo, "imagen": f"Imgs/{clave}.{extension}",
-            "mascara_predicha": f"Pred/{clave}.png", "huella": busqueda["huella"],
-            "coincidencia": busqueda["tipo"], "foto_parecida": busqueda.get("foto_parecida", ""),
-            "distancia": busqueda.get("distancia", ""),
-            # lugar: si es una foto del dataset se hereda; si no, queda por asignar
-            "lugar": busqueda.get("lugar", "") if busqueda["tipo"] != "nueva" else "por asignar",
-            "pct_iguana": round(100 * float(pred.mean()), 3), **ajustes}
-    registro = cargar_subidas()
-    if not registro.empty:
-        registro = registro[registro["md5"] != clave]
-    registro = pd.concat([registro, pd.DataFrame([fila])], ignore_index=True)
-    registro.to_csv(REGISTRO_SUBIDAS, index=False)
-    return fila
+            lineas.append(f"{lib} {version(lib)}")
+        except PackageNotFoundError:
+            pass
+    RUTA_RESULTADOS.mkdir(exist_ok=True)
+    (RUTA_RESULTADOS / "entorno.txt").write_text("\n".join(lineas) + "\n", encoding="utf-8")
+    return lineas

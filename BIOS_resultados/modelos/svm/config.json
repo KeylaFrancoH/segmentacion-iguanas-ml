@@ -1,0 +1,16 @@
+{
+  "modelo": "SVM",
+  "auc_roc_media": 0.7470761965173816,
+  "auc_roc_de": 0.06670898096547749,
+  "pr_auc_media": 0.039607619096761935,
+  "pr_auc_de": 0.03565324784249627,
+  "seg_entrenar_media": 132.35999999999999,
+  "seg_predecir_media": 41.7,
+  "params": {
+    "C": 1.0,
+    "gamma": 0.0010638297872340426
+  },
+  "combinaciones_probadas": 4,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

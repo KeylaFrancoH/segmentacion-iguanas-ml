@@ -1,0 +1,16 @@
+{
+  "modelo": "Random Forest",
+  "auc_roc_media": 0.7611015648477363,
+  "auc_roc_de": 0.07571759554326253,
+  "pr_auc_media": 0.05422374219141105,
+  "pr_auc_de": 0.044954582068913035,
+  "seg_entrenar_media": 519.5600000000001,
+  "seg_predecir_media": 58.11999999999999,
+  "params": {
+    "max_features": 0.2,
+    "min_samples_leaf": 10
+  },
+  "combinaciones_probadas": 4,
+  "iguana_por_foto": 3000,
+  "fondo_por_foto": 3000
+}

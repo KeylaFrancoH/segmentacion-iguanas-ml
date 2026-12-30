@@ -1,0 +1,6 @@
+pliegue,lugares_val,fotos_val,filas_entrenamiento,auc_roc,pr_auc,seg_entrenar,seg_predecir
+0,"L01_copa_arbol, L04_arbol_grande",26,506697,0.6796949917899676,0.008677187094698988,118.5,19.5
+1,"L03_parque_urbano, L06_baranda_blanca",26,483976,0.7487923713709497,0.0318495291699068,119.1,19.4
+2,"L09_baranda_grava, L14_matorral_tronco",25,479267,0.7205622933132987,0.044153833292193245,116.4,18.3
+3,"L02_arbol_hojas_largas, L05_reja_banca, L10_rama_hojas",27,471152,0.747535716316332,0.042274060801541724,125.0,25.4
+4,"L07_orilla_puente, L08_rama_quebrada, L13_roca_blanca",25,507140,0.6009389410991051,0.009222176964073483,190.0,20.3

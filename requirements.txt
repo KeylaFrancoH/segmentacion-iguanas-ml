@@ -15,3 +15,14 @@ ipykernel==7.4.0
 openpyxl==3.1.5          # comparacion_modelos.xlsx
 streamlit==1.68.0
 huggingface_hub==2.6.0
+# Dependencias de PyRadiomics (características por píxel)
+SimpleITK==2.6.0
+PyWavelets==1.9.0
+pykwalify==1.8.0
+docopt==0.6.2
+setuptools
+wheel
+versioneer==0.30
+# MLP con dropout (versión CPU): pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+# pyradiomics==3.0.1 no tiene versión compilada para Python 3.11 en Windows:
+# se instala aparte compilándolo (ver "Instalación" en el README).
