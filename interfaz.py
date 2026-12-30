@@ -30,7 +30,9 @@ CARPETA_COMP = F.RUTA_RESULTADOS / "comparacion"
 # Datos (en caché)
 # ---------------------------------------------------------------------------
 @st.cache_data
-def leer_comparacion():
+def leer_comparacion(marcas):
+    """marcas: fechas de modificación de los archivos; si el cuaderno 10 se vuelve a ejecutar, cambian
+    y la tabla se relee (sin esto la app seguiría usando la tabla vieja guardada en caché)."""
     comp = pd.read_csv(CARPETA_COMP / "tabla_comparacion.csv")
     sel = F.leer_json(F.RUTA_RESULTADOS / "seleccion.json")
     return comp, sel
@@ -142,7 +144,8 @@ def color_errores(rgb, m, pred):
 # ---------------------------------------------------------------------------
 # Interfaz
 # ---------------------------------------------------------------------------
-comp, sel = leer_comparacion()
+comp, sel = leer_comparacion(tuple(p.stat().st_mtime for p in
+                                   [CARPETA_COMP / "tabla_comparacion.csv", F.RUTA_RESULTADOS / "seleccion.json"]))
 tabla = leer_tabla()
 empatados = comp[comp["empatado"]].sort_values("auc_roc_media", ascending=False)
 umbral_fijo = dict(zip(comp["modelo"], comp["umbral"]))
