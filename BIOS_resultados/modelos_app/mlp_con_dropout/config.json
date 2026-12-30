@@ -8,8 +8,8 @@
     ],
     "dropout": 0.4
   },
-  "umbral": 0.8166823387145996,
-  "auc_roc_media_cv": 0.7495462871741904,
+  "umbral": 0.6463804244995117,
+  "auc_roc_media_cv": 0.7959347580221009,
   "fotos_entrenamiento": 129,
   "filas_entrenamiento": 612058,
   "segundos_entrenar": 145.0,
@@ -296,5 +296,6 @@
     "B_ngtdm_Complexity",
     "B_ngtdm_Contrast",
     "B_ngtdm_Strength"
-  ]
+  ],
+  "sigma": 8
 }

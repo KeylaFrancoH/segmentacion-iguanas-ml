@@ -245,13 +245,32 @@ def caracteristicas_archivo(ruta, destino):
     return destino, time.time() - t
 
 
-def predecir_mapa(modelo, X, valido):
+def predecir_mapa(modelo, X, valido, sigma=0):
     """Mapa de puntaje (alto x ancho) de una foto a partir de su tabla de características.
-    NaN fuera de los píxeles válidos."""
+    NaN fuera de los píxeles válidos. Con sigma > 0 se suaviza (ver suavizar_mapa)."""
     Xv = np.nan_to_num(X[valido].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     mapa = np.full(valido.shape, np.nan, np.float32)
     mapa[valido] = puntaje(modelo, Xv)
-    return mapa
+    return suavizar_mapa(mapa, valido, sigma)
+
+
+# Valores de sigma (en píxeles de la foto de 512 x 384) que prueba el cuaderno 10; 0 = sin suavizar.
+SIGMAS = [0, 2, 4, 8, 12]
+
+
+def suavizar_mapa(mapa, valido, sigma):
+    """Promedio gaussiano del puntaje de cada píxel con el de sus vecinos (radio ~ sigma).
+    Solo se promedian píxeles válidos: las franjas negras no entran en el promedio.
+    El modelo clasifica cada píxel por separado; el suavizado refuerza las zonas donde
+    muchos vecinos tienen puntaje alto y apaga los píxeles sueltos. No cambia el modelo."""
+    if not sigma:
+        return mapa
+    from scipy.ndimage import gaussian_filter
+    num = gaussian_filter(np.where(valido, np.nan_to_num(mapa), 0.0).astype(np.float64), sigma)
+    den = gaussian_filter(valido.astype(np.float64), sigma)
+    out = np.full(valido.shape, np.nan, np.float32)
+    out[valido] = num[valido] / np.maximum(den[valido], 1e-6)
+    return out
 
 
 def nombres_caracteristicas():
@@ -361,6 +380,26 @@ def pr_auc(y, puntaje):
 def iou(pred, verdad):
     union = np.logical_or(pred, verdad).sum()
     return float(np.logical_and(pred, verdad).sum() / union) if union > 0 else 1.0
+
+
+def metricas_clasificacion(pred, verdad):
+    """Sensibilidad, precisión y F1 de la clase iguana (pred y verdad: arreglos booleanos)."""
+    tp = int(np.logical_and(pred, verdad).sum())
+    n_pred, n_pos = int(pred.sum()), int(verdad.sum())
+    sens = tp / n_pos if n_pos else 0.0
+    prec = tp / n_pred if n_pred else 0.0
+    f1 = 2 * tp / (n_pred + n_pos) if (n_pred + n_pos) else 0.0
+    return {"sensibilidad": sens, "precision": prec, "f1": f1,
+            "vp": tp, "fp": n_pred - tp, "fn": n_pos - tp, "vn": int(len(verdad) - n_pred - n_pos + tp)}
+
+
+def umbral_f1(y, puntaje):
+    """Umbral con mayor F1 de la clase iguana, con todos los píxeles juntos."""
+    from sklearn.metrics import precision_recall_curve
+    pr, rc, umbrales = precision_recall_curve(y, puntaje)
+    f1 = 2 * pr[:-1] * rc[:-1] / np.maximum(pr[:-1] + rc[:-1], 1e-12)
+    k = int(np.argmax(f1))
+    return float(umbrales[k]), float(f1[k])
 
 
 def puntaje(modelo, X):

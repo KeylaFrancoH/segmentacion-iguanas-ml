@@ -4,8 +4,8 @@
     "max_depth": 6,
     "learning_rate": 0.1
   },
-  "umbral": 0.7000376763852917,
-  "auc_roc_media_cv": 0.7712551868497914,
+  "umbral": 0.5279746055603027,
+  "auc_roc_media_cv": 0.823211716328047,
   "fotos_entrenamiento": 129,
   "filas_entrenamiento": 612058,
   "segundos_entrenar": 49.4,
@@ -292,5 +292,6 @@
     "B_ngtdm_Complexity",
     "B_ngtdm_Contrast",
     "B_ngtdm_Strength"
-  ]
+  ],
+  "sigma": 8
 }

@@ -4,10 +4,12 @@
 
 - Solo usa fotos de desarrollo: las 19 de prueba no se leen.
 - Misma receta que la validación cruzada (hasta 3000 píxeles de iguana y 3000 de fondo por foto), así
-  el umbral fijo de cada modelo del cuaderno 10 sigue valiendo. El MLP aparta ~20 % de los lugares
+  el σ del suavizado y el umbral fijo de cada modelo del cuaderno 10 siguen valiendo. El MLP aparta ~20 % de los lugares
   para detenerse a tiempo, igual que en la validación cruzada.
 - Guarda cada modelo en BIOS_resultados/modelos_app/<modelo>/ (modelo.joblib y config.json).
 - Después calcula las características de las fotos de imagenes_nuevas/ (caracteristicas/nuevas/).
+- Si un modelo ya está entrenado no se reentrena: solo se actualizan σ y umbral en su config.json
+  (el suavizado y el umbral se aplican después del modelo, no cambian el entrenamiento).
 """
 import sys
 import time
@@ -33,7 +35,11 @@ def entrenar_empatados():
         params = F.json.loads(r["params"])
         carpeta = RUTA_APP / F.nombre_carpeta(r["modelo"])
         if (carpeta / "modelo.joblib").exists():
-            print(f"{r['modelo']}: ya entrenado", flush=True)
+            cfg = F.leer_json(carpeta / "config.json")
+            cfg.update({"sigma": int(r["sigma"]), "umbral": float(r["umbral"]),
+                        "auc_roc_media_cv": float(r["auc_roc_media"])})
+            F.guardar_json(carpeta / "config.json", cfg)
+            print(f"{r['modelo']}: ya entrenado (sigma y umbral actualizados)", flush=True)
             continue
         modelo = F.crear_modelo(r["modelo"], **params)
         t0 = time.time()
@@ -49,7 +55,7 @@ def entrenar_empatados():
         carpeta.mkdir(parents=True, exist_ok=True)
         joblib.dump(modelo, carpeta / "modelo.joblib")
         F.guardar_json(carpeta / "config.json",
-                       {"modelo": r["modelo"], "params": params, "umbral": float(r["umbral"]),
+                       {"modelo": r["modelo"], "params": params, "sigma": int(r["sigma"]), "umbral": float(r["umbral"]),
                         "auc_roc_media_cv": float(r["auc_roc_media"]), "fotos_entrenamiento": len(fotos),
                         "filas_entrenamiento": int(len(y)), "segundos_entrenar": round(seg, 1),
                         "caracteristicas": datos.nombres})
