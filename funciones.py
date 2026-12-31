@@ -393,6 +393,18 @@ def metricas_clasificacion(pred, verdad):
             "vp": tp, "fp": n_pred - tp, "fn": n_pos - tp, "vn": int(len(verdad) - n_pred - n_pos + tp)}
 
 
+# Porcentajes de píxeles por foto que prueba el cuaderno 10 para la regla relativa.
+PORCENTAJES = [0.5, 1, 2, 3, 4, 6]
+
+
+def marcar_porcentaje(mapa, valido, porcentaje):
+    """Regla relativa: marca como iguana el `porcentaje` % de píxeles válidos con mayor puntaje de la foto.
+    No depende de la escala del puntaje, así que sirve aunque una foto nueva (otra cámara, otra luz)
+    tenga puntajes más bajos en general. Devuelve la máscara booleana y el umbral de esa foto."""
+    u = float(np.quantile(mapa[valido], 1 - porcentaje / 100))
+    return (mapa >= u) & valido, u
+
+
 def umbral_f1(y, puntaje):
     """Umbral con mayor F1 de la clase iguana, con todos los píxeles juntos."""
     from sklearn.metrics import precision_recall_curve

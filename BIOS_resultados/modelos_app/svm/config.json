@@ -4,7 +4,6 @@
     "C": 1.0,
     "gamma": 0.0010638297872340426
   },
-  "umbral": -0.00010144642146769911,
   "auc_roc_media_cv": 0.7944823841132582,
   "fotos_entrenamiento": 129,
   "filas_entrenamiento": 612058,
@@ -293,5 +292,6 @@
     "B_ngtdm_Contrast",
     "B_ngtdm_Strength"
   ],
-  "sigma": 8
+  "sigma": 8,
+  "porcentaje": 3.0
 }

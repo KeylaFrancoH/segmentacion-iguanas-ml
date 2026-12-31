@@ -4,8 +4,8 @@ Ejecutar:  streamlit run interfaz.py
 
 Muestra los puntajes FUERA DE PLIEGUE de las 129 fotos de desarrollo: cada foto la puntuó un modelo
 entrenado sin su lugar (validación cruzada por lugar). Las 19 fotos de prueba no se usan aquí.
-Cada modelo usa el suavizado (σ) y el umbral por F1 que fijó el cuaderno 10. Si en una foto ningún
-píxel supera el umbral, se muestra "No se detectó iguana".
+Cada modelo usa el suavizado (σ) y el porcentaje por foto que fijó el cuaderno 10: se marca como
+iguana el p % de píxeles con mayor puntaje de cada foto.
 
 La pestaña "Imágenes nuevas" usa los modelos de entrenar_modelos_app.py (entrenados con las 129 fotos
 de desarrollo) sobre las fotos de imagenes_nuevas/ o una foto subida.
@@ -68,32 +68,28 @@ def foto(numero, ruta):
     return rgb
 
 
-def metricas(mapa, m, v, umbral):
+def marcar(mapa, v, porcentaje):
+    return F.marcar_porcentaje(mapa, v, porcentaje)[0]
+
+
+def metricas(mapa, m, v, porcentaje):
     p, y = mapa[v], m[v].astype(bool)
-    r = F.metricas_clasificacion(p >= umbral, y)
+    r = F.metricas_clasificacion(marcar(mapa, v, porcentaje)[v], y)
     return {"AUC-ROC": F.auc_roc(y.astype(int), p), "PR-AUC": F.pr_auc(y.astype(int), p),
             "F1": r["f1"], "Sensibilidad": r["sensibilidad"], "Precisión": r["precision"],
             "% marcado": 100 * (r["vp"] + r["fp"]) / len(y)}
 
 
 @st.cache_data(show_spinner="Calculando métricas de las 129 fotos…")
-def metricas_todas(modelo, umbral, sigma):
+def metricas_todas(modelo, porcentaje, sigma):
     filas = []
     for n, r in leer_tabla().iterrows():
         m, v = referencia(n)
+        mp = mapa_modelo(modelo, n, sigma)
         filas.append({"foto": n, "lugar": r["lugar"], "pliegue": int(r["pliegue"]),
-                      **metricas(mapa_modelo(modelo, n, sigma), m, v, umbral)})
-    t = pd.DataFrame(filas)
-    t["detecta"] = t["% marcado"] > 0
-    return t
-
-
-@st.cache_data(show_spinner="Calculando el rango de puntajes…")
-def rango(modelo, sigma):
-    """Mínimo y máximo de los puntajes suavizados (el SVM no da probabilidades sino distancias)."""
-    mins, maxs = zip(*[(np.nanmin(mp), np.nanmax(mp)) for n in leer_tabla().index
-                       for mp in [mapa_modelo(modelo, n, sigma)]])
-    return float(min(mins)), float(max(maxs))
+                      **metricas(mp, m, v, porcentaje),
+                      "toca_iguana": bool((marcar(mp, v, porcentaje) & m.astype(bool)).any())})
+    return pd.DataFrame(filas)
 
 
 RUTA_APP = F.RUTA_RESULTADOS / "modelos_app"
@@ -116,8 +112,6 @@ def predecir_nueva(modelo, ruta_npz, sigma, _marca):
     z = np.load(ruta_npz)
     return z["rgb"], z["valido"], F.predecir_mapa(modelo_app(modelo), z["X"], z["valido"], sigma=sigma)
 
-
-SIN_DETECCION = "No se detectó iguana: ningún píxel supera el umbral."
 
 
 # ---------------------------------------------------------------------------
@@ -148,14 +142,18 @@ comp, sel = leer_comparacion(tuple(p.stat().st_mtime for p in
                                    [CARPETA_COMP / "tabla_comparacion.csv", F.RUTA_RESULTADOS / "seleccion.json"]))
 tabla = leer_tabla()
 empatados = comp[comp["empatado"]].sort_values("auc_roc_media", ascending=False)
-umbral_fijo = dict(zip(comp["modelo"], comp["umbral"]))
+if "porcentaje" not in comp.columns or "porcentaje" not in sel:
+    st.info("La tabla de comparación es de una versión anterior. Ejecuta el cuaderno 10 "
+            "(10_comparacion_seleccion.ipynb) y recarga esta página.")
+    st.stop()
+porcentaje_de = dict(zip(comp["modelo"], comp["porcentaje"].astype(float)))
 sigma_de = dict(zip(comp["modelo"], comp["sigma"].astype(int)))
 
 st.title("IguanaSeg · clasificación de píxeles")
 st.caption("Predicciones fuera de pliegue en las 129 fotos de desarrollo (validación cruzada por lugar): "
            "cada foto la puntuó un modelo que no vio su lugar al entrenar. Las fotos de prueba no se usan aquí. "
-           "Cada píxel se clasifica como iguana o fondo; el puntaje se suaviza con sus vecinos (σ) y el umbral "
-           "es el de mayor F1 en desarrollo.")
+           "Cada píxel se clasifica como iguana o fondo; el puntaje se suaviza con sus vecinos (σ) y se marca "
+           "el p % de píxeles con mayor puntaje de cada foto (p de mayor F1 en desarrollo).")
 
 with st.sidebar:
     st.header("Opciones")
@@ -164,16 +162,15 @@ with st.sidebar:
                           index=list(empatados["modelo"]).index(sel["modelo"]), format_func=etiqueta.get)
     sigma = sigma_de[modelo]
     st.write(f"Suavizado: **σ = {sigma}** píxeles")
-    lo, hi = rango(modelo, sigma)
-    usar_fijo = st.toggle("Usar el umbral fijo del cuaderno 10 (mayor F1)", value=True)
+    usar_fijo = st.toggle("Usar el porcentaje fijo del cuaderno 10 (mayor F1)", value=True)
     if usar_fijo:
-        umbral = umbral_fijo[modelo]
-        st.write(f"Umbral: **{umbral:.4f}**")
+        porc = porcentaje_de[modelo]
+        st.write(f"Se marca el **{porc:g} %** de píxeles con mayor puntaje de cada foto")
     else:
-        umbral = st.slider("Umbral", lo, hi, float(umbral_fijo[modelo]), (hi - lo) / 500, format="%.4f")
+        porc = st.slider("% de píxeles marcados en cada foto", 0.1, 10.0, porcentaje_de[modelo], 0.1)
     st.divider()
     orden = st.radio("Ordenar fotos por", ["número", "F1 (mejor primero)", "F1 (peor primero)"])
-    met = metricas_todas(modelo, umbral, sigma)
+    met = metricas_todas(modelo, porc, sigma)
     if orden != "número":
         met_ord = met.sort_values("F1", ascending=orden.endswith("peor primero)"))
     else:
@@ -188,10 +185,8 @@ with pestanas[0]:
     rgb = foto(numero, tabla.loc[numero, "foto"])
     m, v = referencia(numero)
     mapa = mapa_modelo(modelo, numero, sigma)
-    pred = (mapa >= umbral) & v
-    r = metricas(mapa, m, v, umbral)
-    if not pred.any():
-        st.warning(SIN_DETECCION)
+    pred = marcar(mapa, v, porc)
+    r = metricas(mapa, m, v, porc)
     cols = st.columns(6)
     for c, (k, val) in zip(cols, r.items()):
         c.metric(k, f"{val:.3f}" if k != "% marcado" else f"{val:.2f} %")
@@ -203,7 +198,7 @@ with pestanas[0]:
     c3.image(color_puntaje(mapa, v), caption=f"Puntaje suavizado (σ = {sigma}; claro = más probable iguana)",
              width="stretch")
     c1, c2, c3 = st.columns(3)
-    c1.image(pred.astype(np.uint8) * 255, caption=f"Píxeles clasificados como iguana (umbral {umbral:.4f})",
+    c1.image(pred.astype(np.uint8) * 255, caption=f"Píxeles clasificados como iguana ({porc:g} % más alto)",
              width="stretch")
     c2.image(color_errores(rgb, m, pred), caption="Verde: acierto · Rojo: falso positivo · Azul: iguana no marcada",
              width="stretch")
@@ -213,32 +208,29 @@ with pestanas[0]:
 
 # --- Comparar empatados ----------------------------------------------------
 with pestanas[1]:
-    st.write(f"Foto **{numero}**, cada modelo con **su** σ y **su** umbral fijo del cuaderno 10.")
+    st.write(f"Foto **{numero}**, cada modelo con **su** σ y **su** porcentaje fijo del cuaderno 10.")
     rgb = foto(numero, tabla.loc[numero, "foto"])
     m, v = referencia(numero)
     cols = st.columns(len(empatados))
     for c, mod in zip(cols, empatados["modelo"]):
         mp = mapa_modelo(mod, numero, sigma_de[mod])
-        u = umbral_fijo[mod]
-        pr = (mp >= u) & v
-        rr = metricas(mp, m, v, u)
+        q = porcentaje_de[mod]
+        pr = marcar(mp, v, q)
+        rr = metricas(mp, m, v, q)
         c.markdown(f"**{mod}**" + (" ★" if mod == sel["modelo"] else ""))
         c.image(color_puntaje(mp, v), width="stretch")
         c.image(color_errores(rgb, m, pr), width="stretch")
-        if pr.any():
-            c.caption(f"AUC {rr['AUC-ROC']:.3f} · F1 {rr['F1']:.3f} · sens. {rr['Sensibilidad']:.2f} · prec. {rr['Precisión']:.2f}")
-        else:
-            c.caption(f"AUC {rr['AUC-ROC']:.3f} · **no se detectó iguana**")
+        c.caption(f"{q:g} % · AUC {rr['AUC-ROC']:.3f} · F1 {rr['F1']:.3f} · sens. {rr['Sensibilidad']:.2f} · prec. {rr['Precisión']:.2f}")
     st.caption("Arriba: puntaje. Abajo: verde acierto, rojo falso positivo, azul iguana no marcada.")
 
 # --- Todas las fotos -------------------------------------------------------
 with pestanas[2]:
-    st.write(f"**{modelo}** con σ = {sigma} y umbral {umbral:.4f}: métricas de cada foto de desarrollo.")
+    st.write(f"**{modelo}** con σ = {sigma} y el {porc:g} % más alto de cada foto: métricas de cada foto de desarrollo.")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("AUC-ROC media por foto", f"{met['AUC-ROC'].mean():.3f}")
     c2.metric("F1 media por foto", f"{met['F1'].mean():.3f}")
     c3.metric("Fotos con F1 > 0.2", int((met["F1"] > 0.2).sum()))
-    c4.metric("Fotos sin detección", int((~met["detecta"]).sum()))
+    c4.metric("Fotos donde lo marcado toca la iguana", f"{int(met['toca_iguana'].sum())} de {len(met)}")
     st.bar_chart(met.groupby("lugar")["F1"].mean().sort_values(), horizontal=True)
     st.dataframe(met.round(3), width="stretch", hide_index=True)
 
@@ -247,11 +239,13 @@ with pestanas[3]:
     st.write(f"Regla de un error estándar: límite = {sel['limite_un_ee']:.4f}. "
              f"Mayor AUC media: **{sel['mayor_auc_media']}**. Elegido (el más simple de los empatados): **{sel['modelo']}**.")
     cols = ["modelo", "sigma", "auc_roc_sin_suavizar", "auc_roc_media", "auc_roc_de", "auc_roc_ee", "empatado",
-            "pr_auc_media", "umbral", "f1", "sensibilidad", "precision", "pct_marcado", "fotos_sin_deteccion", "params"]
+            "pr_auc_media", "porcentaje", "f1", "f1_umbral_fijo", "sensibilidad", "precision", "fotos_toca_iguana", "params"]
     st.dataframe(comp[cols].round(4), width="stretch", hide_index=True)
     st.caption("auc_roc_media, pr_auc_media, f1, sensibilidad y precisión son con el puntaje suavizado (σ); "
-               "f1, sensibilidad y precisión cuentan todos los píxeles de las 129 fotos juntos.")
-    for archivo, texto in [("suavizado_auc.png", "Efecto del suavizado"),
+               "f1, sensibilidad y precisión cuentan todos los píxeles de las 129 fotos juntos. "
+               "f1_umbral_fijo es el F1 con un umbral fijo, como comparación.")
+    for archivo, texto in [("suavizado_auc.png", "Efecto del suavizado"), ("regla_decision.png", "Porcentaje por foto frente a umbral fijo"),
+                           ("tamano_oclusion.png", "F1 según tamaño de la iguana y oclusión"),
                            ("comparacion_auc.png", "AUC-ROC y PR-AUC"), ("auc_por_pliegue.png", "AUC-ROC por pliegue"),
                            ("curvas_roc_pr.png", "Curvas ROC y precisión-sensibilidad")]:
         if (CARPETA_COMP / archivo).exists():
@@ -299,20 +293,18 @@ with pestanas[4]:
     if listas and not faltan:
         nombre = st.selectbox("Imagen", list(listas))
         npz = listas[nombre]
-        comparar = st.toggle("Ver los 5 modelos empatados a la vez", value=False)
+        comparar = st.toggle(f"Ver los {len(empatados)} modelos empatados a la vez", value=False)
         if not comparar:
             rgb, v, mapa = predecir_nueva(modelo, str(npz), sigma, npz.stat().st_mtime)
-            pred = (mapa >= umbral) & v
-            if pred.any():
-                st.caption(f"{modelo} · σ = {sigma} · umbral {umbral:.4f} · clasificado como iguana: "
-                           f"{100 * pred.sum() / v.sum():.2f} % de los píxeles válidos (en las fotos BIOS la iguana ocupa ~1 %)")
-            else:
-                st.warning(SIN_DETECCION)
+            pred = marcar(mapa, v, porc)
+            st.caption(f"{modelo} · σ = {sigma} · se marca el {porc:g} % de píxeles con mayor puntaje de la foto "
+                       f"(en las fotos BIOS la iguana ocupa ~1 %). Lo marcado es lo que el modelo considera más "
+                       f"parecido a iguana en esta foto, no una garantía de que sea iguana.")
             c1, c2 = st.columns(2)
             c1.image(rgb, caption="Foto (llevada a 4:3 y 512 × 384)", width="stretch")
             c2.image(color_puntaje(mapa, v), caption="Puntaje (claro = más probable iguana)", width="stretch")
             c1, c2 = st.columns(2)
-            c1.image(pred.astype(np.uint8) * 255, caption=f"Píxeles clasificados como iguana (blanco, umbral {umbral:.4f})",
+            c1.image(pred.astype(np.uint8) * 255, caption=f"Píxeles clasificados como iguana (blanco, {porc:g} % más alto)",
                      width="stretch")
             sup = rgb.copy()
             sup[pred] = [255, 0, 0]
@@ -321,16 +313,13 @@ with pestanas[4]:
             cols = st.columns(len(empatados))
             for c, mod in zip(cols, empatados["modelo"]):
                 rgb, v, mp = predecir_nueva(mod, str(npz), sigma_de[mod], npz.stat().st_mtime)
-                pr = (mp >= umbral_fijo[mod]) & v
+                pr = marcar(mp, v, porcentaje_de[mod])
                 sup = rgb.copy()
                 sup[pr] = [255, 0, 0]
                 c.markdown(f"**{mod}**" + (" ★" if mod == sel["modelo"] else ""))
                 c.image(color_puntaje(mp, v), width="stretch")
                 c.image(pr.astype(np.uint8) * 255, width="stretch")
                 c.image(sup, width="stretch")
-                if pr.any():
-                    c.caption(f"σ = {sigma_de[mod]} · umbral {umbral_fijo[mod]:.4f} · clasificado {100 * pr.sum() / v.sum():.2f} %")
-                else:
-                    c.caption("**No se detectó iguana**")
+                c.caption(f"σ = {sigma_de[mod]} · {porcentaje_de[mod]:g} % más alto")
             st.caption("Fila 1: puntaje suavizado. Fila 2: píxeles clasificados como iguana (blanco). "
                        "Fila 3: los mismos píxeles sobre la foto (rojo).")
